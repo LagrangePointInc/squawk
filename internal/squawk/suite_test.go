@@ -219,8 +219,9 @@ func TestLocalChecks(t *testing.T) {
 	})
 }
 
-// Item 5: on success the token file is mode 0600, written by rename, and the
-// next trade follows the margin rule, with the floor holding.
+// Item 5: on success the token file is mode 0600, written by rename over an
+// existing target, and the next trade follows the margin rule, with the
+// floor holding.
 func TestSuccessWrite(t *testing.T) {
 	h := newHarness(t)
 	if err := os.WriteFile(h.cfg.Token, []byte("old"), 0o644); err != nil {
@@ -229,15 +230,35 @@ func TestSuccessWrite(t *testing.T) {
 	if err := os.Chmod(h.cfg.Token, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	before, _ := os.Stat(h.cfg.Token)
-	h.setHandler(h.success(100))
+	// The previous token's expiry is recorded and still ahead, so the target
+	// survives the start and the first write has to replace it.
+	now := time.Now()
+	if err := saveState(h.cfg.StateDir, state{
+		LastSuccess: ms(now.Add(-time.Minute)), TokenExpiry: ms(now.Add(time.Hour)), FreshUntil: ms(now.Add(time.Hour - 30*time.Second)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(h.cfg.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var survived atomic.Bool
+	issue := h.success(100)
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		// The request comes after the start and before the write.
+		if fi, err := os.Stat(h.cfg.Token); err == nil && os.SameFile(before, fi) {
+			survived.Store(true)
+		}
+		issue(w, r)
+	})
 	h.start(testPolicy())
 	a := h.waitAttempts(1)
 	want(t, "outcome", a[0]["outcome"], "success")
 	want(t, "expires_in", num(a[0], "expires_in"), 100)
 	want(t, "http_status", num(a[0], "http_status"), 200)
-	// The file from the previous process lifetime has no recorded expiry, so
-	// it is removed at start; the token written replaces nothing in place.
+	if !survived.Load() {
+		t.Fatal("the existing token file did not survive the start, so its replacement is not tested")
+	}
 	fi, err := os.Stat(h.cfg.Token)
 	if err != nil {
 		t.Fatal(err)
@@ -262,6 +283,29 @@ func TestSuccessWrite(t *testing.T) {
 	}
 }
 
+// A token file left by an earlier run whose expiry squawk did not record is
+// removed at start.
+func TestUnrecordedTokenRemovedAtStart(t *testing.T) {
+	h := newHarness(t)
+	if err := os.WriteFile(h.cfg.Token, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var present atomic.Bool
+	present.Store(true)
+	issue := h.success(100)
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(h.cfg.Token); err != nil {
+			present.Store(false)
+		}
+		issue(w, r)
+	})
+	h.start(testPolicy())
+	h.waitAttempts(1)
+	if present.Load() {
+		t.Error("a token file with no recorded expiry was still there at the first request")
+	}
+}
+
 func TestFloorHolds(t *testing.T) {
 	h := newHarness(t)
 	h.setHandler(h.success(1))
@@ -275,43 +319,83 @@ func TestFloorHolds(t *testing.T) {
 	}
 }
 
-// Item 5: the write is atomic: a reader sees the old content or the new,
-// never a mix or a partial file.
+// Item 5: the write is atomic: a reader reading throughout sees the old
+// content or the new, never a mix, a partial file or no file, and sees both;
+// every write replaces the target with a new file holding what was written.
 func TestTokenWriteIsAtomic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	a, b := bytes.Repeat([]byte("a"), 256<<10), bytes.Repeat([]byte("b"), 256<<10)
 	if err := writeFileAtomic(path, a); err != nil {
 		t.Fatal(err)
 	}
+	var reads atomic.Int64
+	var sawA, sawB atomic.Bool
 	stop := make(chan struct{})
 	bad := make(chan string, 1)
 	go func() {
+		defer close(bad)
 		for {
-			select {
-			case <-stop:
-				close(bad)
-				return
-			default:
-			}
 			got, err := os.ReadFile(path)
-			if err != nil || !(bytes.Equal(got, a) || bytes.Equal(got, b)) {
+			switch {
+			case err != nil:
+				bad <- "a read found no readable file during the writes"
+				return
+			case bytes.Equal(got, a):
+				sawA.Store(true)
+			case bytes.Equal(got, b):
+				sawB.Store(true)
+			default:
 				bad <- "a read saw a partial or mixed file"
 				return
 			}
+			reads.Add(1)
+			select {
+			case <-stop:
+				return
+			default:
+			}
 		}
 	}()
+	if !waitFor(5*time.Second, func() bool { return reads.Load() > 0 }) {
+		t.Fatal("the reader never read")
+	}
+	prev, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 200; i++ {
 		data := a
 		if i%2 == 0 {
 			data = b
 		}
+		n := reads.Load()
 		if err := writeFileAtomic(path, data); err != nil {
 			t.Fatal(err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(prev, fi) {
+			t.Fatalf("write %d did not replace the target: it is the same file", i)
+		}
+		prev = fi
+		if got, _ := os.ReadFile(path); !bytes.Equal(got, data) {
+			t.Fatalf("after write %d the target does not hold what was written", i)
+		}
+		if !waitFor(5*time.Second, func() bool { return reads.Load() > n }) {
+			t.Fatalf("the reader stopped reading at write %d", i)
 		}
 	}
 	close(stop)
 	if msg, ok := <-bad; ok {
 		t.Fatal(msg)
+	}
+	if !sawA.Load() || !sawB.Load() {
+		t.Errorf("the reader saw a: %v, b: %v; want both", sawA.Load(), sawB.Load())
+	}
+	if n := reads.Load(); n < 200 {
+		t.Errorf("%d reads during 200 writes", n)
 	}
 	entries, _ := os.ReadDir(filepath.Dir(path))
 	if len(entries) != 1 {
