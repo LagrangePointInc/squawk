@@ -672,7 +672,8 @@ func TestLivenessHoldsWhileEndpointHangs(t *testing.T) {
 	}
 }
 
-// C2: readiness falls when the token file cannot be written.
+// C2: readiness falls when the token file cannot be written, and stays down
+// through later failed trades until a write succeeds.
 func TestReadinessFallsWhenTokenCannotBeWritten(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("skipped as root: a read-only directory does not stop root writing")
@@ -683,12 +684,56 @@ func TestReadinessFallsWhenTokenCannotBeWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	var phase atomic.Int32 // 0: success answers; 1: HTTP 500; 2: success again
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if phase.Load() == 1 {
+			answer(500, "application/json", `{"error":"server_error"}`)(w, r)
+			return
+		}
+		h.success(300)(w, r)
+	})
 	h.start(testPolicy())
 	a := h.waitAttempts(1)[0]
 	want(t, "failure_class", a["failure_class"], "write_failed")
 	want(t, "http_status", num(a, "http_status"), 200)
 	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
 		t.Errorf("readiness = %v %q, want false write_failed", ok, code)
+	}
+	// The endpoint now fails while the directory is still not writable: no
+	// write is tried, and readiness stays down.
+	phase.Store(1)
+	n := len(h.attempts())
+	if !waitFor(5*time.Second, func() bool {
+		l := h.attempts()
+		return len(l) > n+1 && l[len(l)-1]["failure_class"] == "http_error"
+	}) {
+		t.Fatal("no http_error attempt after the failed write")
+	}
+	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
+		t.Errorf("readiness after an endpoint failure with the write unresolved = %v %q, want false write_failed", ok, code)
+	}
+	// The directory is writable again but the endpoint still fails: nothing
+	// has been written yet, so readiness stays down.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	n = len(h.attempts())
+	if !waitFor(5*time.Second, func() bool { return len(h.attempts()) > n+1 }) {
+		t.Fatal("no further attempts")
+	}
+	if ok, _ := h.probe(ProbeReadiness); ok {
+		t.Error("readiness passes before any write has succeeded")
+	}
+	// Recovery: a trade succeeds and its token is written; readiness passes.
+	phase.Store(2)
+	if !waitFor(5*time.Second, func() bool { l := h.attempts(); return l[len(l)-1]["outcome"] == "success" }) {
+		t.Fatal("no successful attempt after recovery")
+	}
+	if _, err := os.Stat(h.cfg.Token); err != nil {
+		t.Fatal("no token file after recovery")
+	}
+	if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+		t.Errorf("readiness after a successful write = %v %q, want pass", ok, code)
 	}
 }
 

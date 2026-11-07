@@ -19,6 +19,7 @@ type state struct {
 	FreshUntil  int64  `json:"fresh_until_ms"`  // startup passes before this
 	LastTick    int64  `json:"last_tick_ms"`    // the loop's last tick
 	LastFailure string `json:"last_failure"`    // failure class code of the last attempt, "" on success
+	WriteFailed bool   `json:"write_failed"`    // the last token write failed and none has succeeded since
 }
 
 func ms(t time.Time) int64 { return t.UnixMilli() }

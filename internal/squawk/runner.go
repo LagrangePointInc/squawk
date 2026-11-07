@@ -139,11 +139,15 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		r.st.LastSuccess = ms(end)
 		r.st.TokenExpiry = ms(end.Add(life))
 		r.st.FreshUntil = ms(end.Add(life - r.Policy.margin(life)))
+		r.st.WriteFailed = false
 		r.failures = 0
 		a.ExpiresIn = res.expiresIn
 		rnd := r.rand()
 		next = r.Policy.nextAttempt(start, end, r.Policy.afterSuccess(life, rnd), rnd)
 	} else {
+		if fc == logline.ClassWriteFailed {
+			r.st.WriteFailed = true
+		}
 		rnd := r.rand()
 		next = r.Policy.nextAttempt(start, end, r.Policy.afterFailure(r.failures, rnd), rnd)
 		r.failures++

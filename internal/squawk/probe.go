@@ -37,8 +37,9 @@ func ProbeFromName(name string) (Probe, bool) {
 //   - startup passes only when the token file exists and the token squawk
 //     wrote has at least the margin of its life left;
 //   - readiness fails only while a local check of the projected token fails
-//     or the token file cannot be written; it never fails only because a
-//     trade failed or the token was removed at its expiry;
+//     or the token file cannot be written (from a failed write until a write
+//     succeeds, whatever the attempts between them answer); it never fails
+//     only because a trade failed or the token was removed at its expiry;
 //   - liveness passes while the loop has ticked within the bound, whatever
 //     the token endpoint's state.
 func Check(p Probe, paths Paths, pol Policy, now time.Time) (bool, logline.FailureClass) {
@@ -55,8 +56,11 @@ func Check(p Probe, paths Paths, pol Policy, now time.Time) (bool, logline.Failu
 		}
 		return false, last
 	case ProbeReadiness:
-		if last.IsLocal() || last == logline.ClassWriteFailed {
+		if last.IsLocal() {
 			return false, last
+		}
+		if st.WriteFailed || last == logline.ClassWriteFailed {
+			return false, logline.ClassWriteFailed
 		}
 		return true, logline.NoFailure
 	case ProbeLiveness:
