@@ -1,0 +1,1038 @@
+package squawk
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/pem"
+	"math"
+	mrand "math/rand/v2"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"squawk/internal/logline"
+	"squawk/internal/testauth"
+)
+
+// Item 1: the request is exactly the documented one.
+func TestRequestShape(t *testing.T) {
+	h := newHarness(t)
+	tok := h.writeAssertion(h.goodClaims())
+	h.start(testPolicy())
+	a := h.waitAttempts(1)
+	want(t, "outcome", a[0]["outcome"], "success")
+	reqs := h.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("%d requests, want 1", len(reqs))
+	}
+	r := reqs[0]
+	want(t, "method", r.method, http.MethodPost)
+	want(t, "path", r.path, "/realms/"+h.canary+"/protocol/openid-connect/token")
+	want(t, "query", r.rawQuery, "")
+	want(t, "content type", r.header.Get("Content-Type"), "application/x-www-form-urlencoded")
+	for _, k := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		if _, ok := r.header[k]; ok {
+			t.Errorf("request carries a %s header", k)
+		}
+	}
+	var keys []string
+	for k, v := range r.form {
+		keys = append(keys, k)
+		if len(v) != 1 {
+			t.Errorf("parameter %s sent %d times", k, len(v))
+		}
+	}
+	sort.Strings(keys)
+	want(t, "parameters", strings.Join(keys, ","), "client_assertion,client_assertion_type,grant_type")
+	want(t, "grant_type", r.form.Get("grant_type"), "client_credentials")
+	want(t, "client_assertion_type", r.form.Get("client_assertion_type"), "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+	if r.form.Get("client_assertion") != tok {
+		t.Error("client_assertion is not the token on disk")
+	}
+}
+
+// Item 2: the assertion is read afresh for every request, across a
+// kubelet-style swap of the ..data symlink.
+func TestAssertionReReadAcrossSymlinkSwap(t *testing.T) {
+	h := newHarness(t)
+	dir := filepath.Dir(h.cfg.Assertion)
+	if err := os.Remove(h.cfg.Assertion); err != nil {
+		t.Fatal(err)
+	}
+	gen := 0
+	swap := func(tok string) {
+		gen++
+		ts := filepath.Join(dir, "..ts_"+strings.Repeat("x", gen))
+		if err := os.Mkdir(ts, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ts, "token"), []byte(tok+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old, _ := os.Readlink(filepath.Join(dir, "..data"))
+		if err := os.Symlink(filepath.Base(ts), filepath.Join(dir, "..data_tmp")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, "..data_tmp"), filepath.Join(dir, "..data")); err != nil {
+			t.Fatal(err)
+		}
+		if old != "" {
+			_ = os.RemoveAll(filepath.Join(dir, old))
+		}
+	}
+	tok1 := testauth.Assertion(t, h.goodClaims())
+	h.addSecret(tok1)
+	swap(tok1)
+	if err := os.Symlink("..data/token", h.cfg.Assertion); err != nil {
+		t.Fatal(err)
+	}
+	h.setHandler(h.success(1))
+	p := testPolicy()
+	p.Floor = 50 * time.Millisecond
+	h.start(p)
+	h.waitAttempts(1)
+	tok2 := testauth.Assertion(t, h.goodClaims())
+	h.addSecret(tok2)
+	swap(tok2)
+	if !waitFor(10*time.Second, func() bool {
+		for _, r := range h.requests() {
+			if r.form.Get("client_assertion") == tok2 {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatal("the swapped-in assertion was never sent")
+	}
+	reqs := h.requests()
+	if reqs[0].form.Get("client_assertion") != tok1 {
+		t.Error("the first request did not carry the first assertion")
+	}
+	seen2 := false
+	for _, r := range reqs {
+		switch r.form.Get("client_assertion") {
+		case tok2:
+			seen2 = true
+		case tok1:
+			if seen2 {
+				t.Error("the old assertion was sent after the new one")
+			}
+		default:
+			t.Error("a request carried an assertion that was never on disk")
+		}
+	}
+}
+
+// Item 3: the trailing newline is trimmed (LF and CRLF).
+func TestTrailingNewlineTrimmed(t *testing.T) {
+	for _, nl := range []string{"\n", "\r\n", "\n\n"} {
+		h := newHarness(t)
+		tok := testauth.Assertion(t, h.goodClaims())
+		h.addSecret(tok)
+		h.writeAssertionRaw(tok + nl)
+		h.start(testPolicy())
+		h.waitAttempts(1)
+		h.stop()
+		if got := h.requests()[0].form.Get("client_assertion"); got != tok {
+			t.Errorf("newline %q: the sent assertion was not trimmed", nl)
+		}
+	}
+}
+
+// Item 4 (with C1): a failed local check is never sent, readiness is false
+// and the line names the check; an old iat with a current exp is sent.
+func TestLocalChecks(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(h *harness, c map[string]any)
+		raw    string
+		remove bool
+		want   string
+	}{
+		{name: "wrong aud", mutate: func(h *harness, c map[string]any) { c["aud"] = []string{"https://issuer.example.com/realms/other"} }, want: "audience_mismatch"},
+		{name: "aud string wrong", mutate: func(h *harness, c map[string]any) { c["aud"] = "https://issuer.example.com/realms/other" }, want: "audience_mismatch"},
+		{name: "aud with a second audience", mutate: func(h *harness, c map[string]any) {
+			c["aud"] = []string{h.env[EnvExpectedAudience], "https://other.example.com"}
+		}, want: "audience_mismatch"},
+		{name: "aud missing", mutate: func(h *harness, c map[string]any) { delete(c, "aud") }, want: "audience_mismatch"},
+		{name: "wrong sub", mutate: func(h *harness, c map[string]any) { c["sub"] = "system:serviceaccount:other:app" }, want: "subject_mismatch"},
+		{name: "sub missing", mutate: func(h *harness, c map[string]any) { delete(c, "sub") }, want: "subject_mismatch"},
+		{name: "past exp", mutate: func(h *harness, c map[string]any) { c["exp"] = time.Now().Unix() - 5 }, want: "token_expired"},
+		{name: "exp missing", mutate: func(h *harness, c map[string]any) { delete(c, "exp") }, want: "token_unreadable"},
+		{name: "not a JWT", raw: "not-a-token\n", want: "token_unreadable"},
+		{name: "empty file", raw: "\n", want: "token_unreadable"},
+		{name: "no file", remove: true, want: "no_token_file"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			switch {
+			case tc.remove:
+				_ = os.Remove(h.cfg.Assertion)
+			case tc.raw != "":
+				h.writeAssertionRaw(tc.raw)
+			default:
+				c := h.goodClaims()
+				tc.mutate(h, c)
+				h.writeAssertion(c)
+			}
+			h.start(testPolicy())
+			a := h.waitAttempts(2)
+			h.stop()
+			if n := len(h.requests()); n != 0 {
+				t.Fatalf("%d requests sent, want none", n)
+			}
+			want(t, "failure_class", a[0]["failure_class"], tc.want)
+			if _, ok := a[0]["http_status"]; ok {
+				t.Error("http_status on a local check's failure")
+			}
+			ok, code := h.probe(ProbeReadiness)
+			if ok || code != tc.want {
+				t.Errorf("readiness = %v %q, want false %q", ok, code, tc.want)
+			}
+			if _, err := os.Stat(h.cfg.Token); err == nil {
+				t.Error("a token file exists")
+			}
+		})
+	}
+	t.Run("old iat with current exp is sent (C1)", func(t *testing.T) {
+		h := newHarness(t)
+		c := h.goodClaims()
+		c["iat"] = time.Now().Add(-72 * time.Hour).Unix()
+		c["nbf"] = c["iat"]
+		tok := h.writeAssertion(c)
+		h.start(testPolicy())
+		a := h.waitAttempts(1)
+		want(t, "outcome", a[0]["outcome"], "success")
+		if r := h.requests(); len(r) != 1 || r[0].form.Get("client_assertion") != tok {
+			t.Error("the assertion with an old iat was not sent")
+		}
+	})
+}
+
+// Item 5: on success the token file is mode 0600, written by rename, and the
+// next trade follows the margin rule, with the floor holding.
+func TestSuccessWrite(t *testing.T) {
+	h := newHarness(t)
+	if err := os.WriteFile(h.cfg.Token, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(h.cfg.Token, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(h.cfg.Token)
+	h.setHandler(h.success(100))
+	h.start(testPolicy())
+	a := h.waitAttempts(1)
+	want(t, "outcome", a[0]["outcome"], "success")
+	want(t, "expires_in", num(a[0], "expires_in"), 100)
+	want(t, "http_status", num(a[0], "http_status"), 200)
+	// The file from the previous process lifetime has no recorded expiry, so
+	// it is removed at start; the token written replaces nothing in place.
+	fi, err := os.Stat(h.cfg.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 || fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		t.Errorf("token file mode %v, want 0600", fi.Mode())
+	}
+	if os.SameFile(before, fi) {
+		t.Error("the token file was rewritten in place, not replaced by rename")
+	}
+	data, _ := os.ReadFile(h.cfg.Token)
+	if !strings.HasPrefix(string(data), "at.") || bytes.ContainsAny(data, "\r\n") {
+		t.Error("token file does not hold exactly the issued token")
+	}
+	gap := ts(t, a[0], "next_attempt").Sub(ts(t, a[0], "time"))
+	if gap < 50*time.Second-time.Second || gap > 70*time.Second+time.Second {
+		t.Errorf("next trade in %v, want 50 s to 70 s (0.6 of 100 s, plus or minus 0.1)", gap)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(h.cfg.Token))
+	if len(entries) != 1 {
+		t.Errorf("token directory holds %d entries, want 1", len(entries))
+	}
+}
+
+func TestFloorHolds(t *testing.T) {
+	h := newHarness(t)
+	h.setHandler(h.success(1))
+	h.start(testPolicy())
+	a := h.waitAttempts(1)
+	gap := ts(t, a[0], "next_attempt").Sub(ts(t, a[0], "time"))
+	// "time" is stamped as the line is written, a little after next_attempt
+	// was computed, so the gap reads up to a few milliseconds short.
+	if gap < 10*time.Second-50*time.Millisecond || gap > 10*time.Second+2*time.Millisecond {
+		t.Errorf("next trade in %v after expires_in 1 s, want the 10 s floor", gap)
+	}
+}
+
+// Item 5: the write is atomic: a reader sees the old content or the new,
+// never a mix or a partial file.
+func TestTokenWriteIsAtomic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	a, b := bytes.Repeat([]byte("a"), 256<<10), bytes.Repeat([]byte("b"), 256<<10)
+	if err := writeFileAtomic(path, a); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	bad := make(chan string, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				close(bad)
+				return
+			default:
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !(bytes.Equal(got, a) || bytes.Equal(got, b)) {
+				bad <- "a read saw a partial or mixed file"
+				return
+			}
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		data := a
+		if i%2 == 0 {
+			data = b
+		}
+		if err := writeFileAtomic(path, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	if msg, ok := <-bad; ok {
+		t.Fatal(msg)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	if len(entries) != 1 {
+		t.Errorf("%d entries after the writes, want 1", len(entries))
+	}
+}
+
+// Item 6: error answers yield the status and a listed code or "other" only.
+func TestErrorAnswers(t *testing.T) {
+	cases := []struct {
+		name         string
+		status       int
+		ctype, body  string
+		class, oauth string
+		wantStatus   int
+	}{
+		{"400 invalid_client with error_description", 400, "application/json", `{"error":"invalid_client","error_description":"CANARY"}`, "http_error", "invalid_client", 400},
+		{"400 unlisted code", 400, "application/json", `{"error":"CANARY"}`, "http_error", "other", 400},
+		{"400 invalid_grant", 400, "application/json", `{"error":"invalid_grant","error_description":"CANARY","error_uri":"https://CANARY.example.com"}`, "http_error", "invalid_grant", 400},
+		{"401", 401, "application/json", `{"error":"unauthorized_client","error_description":"CANARY"}`, "http_error", "unauthorized_client", 401},
+		{"403 empty", 403, "", ``, "http_error", "other", 403},
+		{"500 server_error", 500, "application/json", `{"error":"server_error","error_description":"CANARY"}`, "http_error", "server_error", 500},
+		{"502 HTML", 502, "text/html", `<html><body>Bad gateway CANARY</body></html>`, "http_error", "other", 502},
+		{"503 temporarily_unavailable", 503, "application/json", `{"error":"temporarily_unavailable"}`, "http_error", "temporarily_unavailable", 503},
+		{"200 unparsable", 200, "application/json", `{"access_token": CANARY`, "bad_response", "", 200},
+		{"200 without token", 200, "application/json", `{"token_type":"Bearer","expires_in":300,"scope":"CANARY"}`, "bad_response", "", 200},
+		{"200 without expires_in", 200, "application/json", `{"access_token":"CANARY"}`, "bad_response", "", 200},
+		{"200 expires_in zero", 200, "application/json", `{"access_token":"CANARY","expires_in":0}`, "bad_response", "", 200},
+		{"200 token with a space", 200, "application/json", `{"access_token":"CANARY CANARY","expires_in":300}`, "bad_response", "", 200},
+		{"201", 201, "application/json", `{"access_token":"CANARY","expires_in":300}`, "http_error", "other", 201},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.setHandler(answer(tc.status, tc.ctype, strings.ReplaceAll(tc.body, "CANARY", h.canary)))
+			h.start(testPolicy())
+			a := h.waitAttempts(1)[0]
+			h.stop()
+			want(t, "failure_class", a["failure_class"], tc.class)
+			want(t, "http_status", num(a, "http_status"), tc.wantStatus)
+			got, _ := a["oauth_error"].(string)
+			want(t, "oauth_error", got, tc.oauth)
+			if _, err := os.Stat(h.cfg.Token); err == nil {
+				t.Error("a token file exists after a failed trade")
+			}
+			if ok, _ := h.probe(ProbeReadiness); !ok {
+				t.Error("readiness fell because a trade failed (C2)")
+			}
+		})
+	}
+}
+
+// A redirect is not followed: the assertion goes to the endpoint only.
+func TestRedirectNotFollowed(t *testing.T) {
+	h := newHarness(t)
+	var other atomic.Int32
+	osrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { other.Add(1) }))
+	osrv.TLS = &tls.Config{Certificates: []tls.Certificate{h.auth.ServerCert(t)}}
+	osrv.StartTLS()
+	defer osrv.Close()
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, osrv.URL+"/"+h.canary, http.StatusTemporaryRedirect)
+	})
+	h.start(testPolicy())
+	a := h.waitAttempts(1)[0]
+	h.stop()
+	want(t, "failure_class", a["failure_class"], "http_error")
+	want(t, "http_status", num(a, "http_status"), 307)
+	if other.Load() != 0 {
+		t.Error("the redirect was followed")
+	}
+}
+
+// Item 7: transport failures, each by its class.
+func TestTransportFailures(t *testing.T) {
+	run := func(t *testing.T, h *harness, endpoint string, wantClass string) {
+		t.Helper()
+		h.cfg.TokenEndpoint = endpoint
+		h.addSecret(endpoint)
+		h.start(testPolicy())
+		a := h.waitAttempts(1)[0]
+		h.stop()
+		want(t, "failure_class", a["failure_class"], wantClass)
+		if _, ok := a["http_status"]; ok {
+			t.Error("http_status on a transport failure")
+		}
+		if ok, _ := h.probe(ProbeReadiness); !ok {
+			t.Error("readiness fell because the transport failed (C2)")
+		}
+	}
+	path := func(h *harness) string { return "/realms/" + h.canary + "/protocol/openid-connect/token" }
+
+	t.Run("refused", func(t *testing.T) {
+		h := newHarness(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		run(t, h, "https://"+addr+path(h), "connect")
+	})
+	t.Run("slow", func(t *testing.T) {
+		h := newHarness(t)
+		h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		})
+		run(t, h, h.srv.URL+path(h), "timeout")
+	})
+	t.Run("hung", func(t *testing.T) {
+		h := newHarness(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close() // held open, never answered
+			}
+		}()
+		run(t, h, "https://"+ln.Addr().String()+path(h), "timeout")
+	})
+	tlsCase := func(name string, cert func(h *harness) tls.Certificate, host string) {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(h.serve))
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert(h)}}
+			srv.StartTLS()
+			defer srv.Close()
+			u := srv.URL
+			if host != "" {
+				u = strings.Replace(u, "127.0.0.1", host, 1)
+			}
+			run(t, h, u+path(h), "tls")
+			if n := len(h.requests()); n != 0 {
+				t.Errorf("%d requests reached a server that failed verification", n)
+			}
+		})
+	}
+	tlsCase("self-signed certificate", func(h *harness) tls.Certificate { return testauth.SelfSigned(t) }, "")
+	tlsCase("certificate outside the mounted chain", func(h *harness) tls.Certificate {
+		return testauth.NewAuthority(t).ServerCert(t, "localhost")
+	}, "")
+	tlsCase("certificate for another name", func(h *harness) tls.Certificate {
+		return h.auth.NamedCert(t, "other.example.com")
+	}, "localhost")
+	t.Run("dns", func(t *testing.T) {
+		h := newHarness(t)
+		run(t, h, "https://squawk-unresolvable.test"+path(h), "dns")
+	})
+}
+
+// The client trusts the mounted bundle only, uses no proxy and follows no
+// redirect.
+func TestClientConfiguration(t *testing.T) {
+	h := newHarness(t)
+	c := newHTTPClient(h.cfg.RootCAs, time.Second)
+	tr := c.Transport.(*http.Transport)
+	if tr.Proxy != nil {
+		t.Error("the transport has a proxy function")
+	}
+	if tr.TLSClientConfig.RootCAs != h.cfg.RootCAs {
+		t.Error("the transport's roots are not the mounted bundle's pool")
+	}
+	if !tr.DisableKeepAlives {
+		t.Error("connections are kept alive")
+	}
+	if c.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Error("redirects are followed")
+	}
+}
+
+// Item 8: back-off grows by doubling with jitter to its cap.
+func TestBackoffProgressionAndCap(t *testing.T) {
+	p := testPolicy()
+	for n := 0; n < 12; n++ {
+		base := p.BackoffBase << n
+		if base > p.BackoffCap || n > 8 {
+			base = p.BackoffCap
+		}
+		lo, hi := time.Duration(float64(base)*0.75), time.Duration(float64(base)*1.25)
+		for _, r := range []float64{0, 0.25, 0.5, 0.999999} {
+			if d := p.afterFailure(n, r); d < lo || d > hi {
+				t.Errorf("afterFailure(%d, %v) = %v, want %v to %v", n, r, d, lo, hi)
+			}
+		}
+	}
+	h := newHarness(t)
+	h.setHandler(answer(500, "application/json", `{"error":"server_error"}`))
+	h.start(p)
+	a := h.waitAttempts(8)
+	h.stop()
+	for i, m := range a[:8] {
+		want(t, "retry_count", num(m, "retry_count"), i)
+		base := p.BackoffBase << i
+		if base > p.BackoffCap {
+			base = p.BackoffCap
+		}
+		gap := ts(t, m, "next_attempt").Sub(ts(t, m, "time"))
+		lo, hi := time.Duration(float64(base)*0.75)-15*time.Millisecond, time.Duration(float64(base)*1.25)+2*time.Millisecond
+		if gap < lo || gap > hi {
+			t.Errorf("attempt %d: next in %v, want %v to %v", i, gap, lo, hi)
+		}
+	}
+}
+
+// Item 9: during an outage the token stays until its expiry, then is removed.
+func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
+	h := newHarness(t)
+	var calls atomic.Int32
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			h.success(2)(w, r)
+			return
+		}
+		answer(503, "text/html", "<html>"+h.canary+"</html>")(w, r)
+	})
+	p := testPolicy()
+	p.Floor = 100 * time.Millisecond
+	p.BackoffBase, p.BackoffCap = 50*time.Millisecond, 100*time.Millisecond
+	h.start(p)
+	a := h.waitAttempts(1)
+	want(t, "outcome", a[0]["outcome"], "success")
+	got := ts(t, a[0], "time")
+	expiry := got.Add(2 * time.Second)
+	for time.Until(expiry) > 300*time.Millisecond {
+		if _, err := os.Stat(h.cfg.Token); err != nil {
+			t.Fatal("the token was removed before its expiry")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !waitFor(5*time.Second, func() bool {
+		for _, m := range h.lines() {
+			if m["event"] == "token_removed" {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatal("no token_removed line")
+	}
+	if _, err := os.Stat(h.cfg.Token); err == nil {
+		t.Error("the token file still exists after its expiry")
+	}
+	for _, m := range h.lines() {
+		if m["event"] == "token_removed" {
+			if at := ts(t, m, "time"); at.Before(expiry.Add(-2 * time.Millisecond)) {
+				t.Errorf("removed at %v, before the expiry %v", at, expiry)
+			}
+			want(t, "last_success", m["last_success"], a[0]["last_success"])
+		}
+	}
+	failures := 0
+	for _, m := range h.attempts() {
+		if m["outcome"] == "failure" {
+			failures++
+		}
+	}
+	if failures < 2 {
+		t.Errorf("%d failed attempts during the outage, want several", failures)
+	}
+	if ok, _ := h.probe(ProbeReadiness); !ok {
+		t.Error("readiness fell when the token was removed during an outage (C2)")
+	}
+	if ok, _ := h.probe(ProbeStartup); ok {
+		t.Error("startup passes with no token on disk")
+	}
+}
+
+// Item 10 (with C2): the probes.
+func TestProbes(t *testing.T) {
+	h := newHarness(t)
+	for _, p := range []Probe{ProbeStartup, ProbeReadiness, ProbeLiveness} {
+		if ok, _ := h.probe(p); ok {
+			t.Errorf("probe %d passes before squawk ran", p)
+		}
+	}
+	h.start(testPolicy())
+	h.waitAttempts(1)
+	for _, p := range []Probe{ProbeStartup, ProbeReadiness, ProbeLiveness} {
+		if ok, code := h.probe(p); !ok || code != "" {
+			t.Errorf("probe %d = %v %q after a success, want pass", p, ok, code)
+		}
+	}
+	// The endpoint fails: readiness and liveness hold (C2).
+	h.setHandler(answer(500, "text/html", h.canary))
+	h.writeAssertion(h.goodClaims())
+	h.stop()
+	p := testPolicy()
+	p.Floor = 10 * time.Millisecond
+	h.start(p)
+	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "http_error" })
+	if ok, _ := h.probe(ProbeReadiness); !ok {
+		t.Error("readiness fell on a failed trade (C2)")
+	}
+	if ok, _ := h.probe(ProbeLiveness); !ok {
+		t.Error("liveness fell on a failed trade")
+	}
+	// A local check fails: readiness falls and names the check.
+	c := h.goodClaims()
+	c["aud"] = "https://issuer.example.com/realms/other"
+	h.writeAssertion(c)
+	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "audience_mismatch" })
+	if ok, code := h.probe(ProbeReadiness); ok || code != "audience_mismatch" {
+		t.Errorf("readiness = %v %q with a wrong audience", ok, code)
+	}
+	// Recovered.
+	h.setHandler(h.success(300))
+	h.writeAssertion(h.goodClaims())
+	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["outcome"] == "success" })
+	if ok, _ := h.probe(ProbeReadiness); !ok {
+		t.Error("readiness did not recover")
+	}
+	// The loop stops: liveness fails once the bound has passed.
+	h.stop()
+	pol := testPolicy()
+	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, pol, time.Now()); !ok {
+		t.Error("liveness failed within the bound")
+	}
+	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, pol, time.Now().Add(pol.LiveBound+time.Second)); ok {
+		t.Error("liveness passes with the loop stalled past the bound")
+	}
+	// Startup fails once less than the margin is left.
+	st, _ := loadState(h.cfg.StateDir)
+	if ok, _ := Check(ProbeStartup, h.cfg.Paths, pol, fromMS(st.FreshUntil).Add(time.Millisecond)); ok {
+		t.Error("startup passes with less than the margin left")
+	}
+}
+
+// Item 10: liveness holds while a request hangs (it never depends on the
+// endpoint).
+func TestLivenessHoldsWhileEndpointHangs(t *testing.T) {
+	h := newHarness(t)
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	p := testPolicy()
+	p.RequestTimeout = 1500 * time.Millisecond
+	h.start(p)
+	end := time.Now().Add(3 * time.Second)
+	time.Sleep(100 * time.Millisecond)
+	for time.Now().Before(end) {
+		if ok, _ := Check(ProbeLiveness, h.cfg.Paths, p, time.Now()); !ok {
+			t.Fatal("liveness failed while the endpoint hung")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// C2: readiness falls when the token file cannot be written.
+func TestReadinessFallsWhenTokenCannotBeWritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipped as root: a read-only directory does not stop root writing")
+	}
+	h := newHarness(t)
+	dir := filepath.Dir(h.cfg.Token)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	h.start(testPolicy())
+	a := h.waitAttempts(1)[0]
+	want(t, "failure_class", a["failure_class"], "write_failed")
+	want(t, "http_status", num(a, "http_status"), 200)
+	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
+		t.Errorf("readiness = %v %q, want false write_failed", ok, code)
+	}
+}
+
+// Item 12: a stop leaves no partial file and writes the stop line last.
+func TestStopLeavesNoPartialFile(t *testing.T) {
+	h := newHarness(t)
+	p := testPolicy()
+	p.Fraction, p.Jitter, p.Floor = 0.0001, 0, time.Millisecond
+	h.start(p)
+	h.waitAttempts(20)
+	h.stop()
+	l := h.lines()
+	want(t, "last line", l[len(l)-1]["event"], "stop")
+	entries, _ := os.ReadDir(filepath.Dir(h.cfg.Token))
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(h.cfg.Token) {
+		t.Errorf("token directory after stop holds %d entries, want the token file only", len(entries))
+	}
+	data, _ := os.ReadFile(h.cfg.Token)
+	issued := false
+	for _, s := range h.allSecrets() {
+		if s == string(data) {
+			issued = true
+		}
+	}
+	if !issued {
+		t.Error("the token file does not hold a whole issued token")
+	}
+}
+
+// Item 13: nothing but the token file is ever written to the token volume.
+func TestTokenVolumeHoldsOnlyTheToken(t *testing.T) {
+	h := newHarness(t)
+	dir := filepath.Dir(h.cfg.Token)
+	stale := filepath.Join(dir, tempPrefix+"stale")
+	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	watch := make(chan struct{})
+	go func() {
+		defer close(watch)
+		end := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(end) {
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				seen[e.Name()] = true
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	p := testPolicy()
+	p.Fraction, p.Jitter, p.Floor = 0.0001, 0, 5*time.Millisecond
+	h.start(p)
+	time.Sleep(500 * time.Millisecond)
+	h.setHandler(answer(500, "", ""))
+	time.Sleep(500 * time.Millisecond)
+	<-watch
+	h.stop()
+	for name := range seen {
+		if name != "token" && name != filepath.Base(stale) && !strings.HasPrefix(name, tempPrefix) {
+			t.Errorf("token directory held %q", name)
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Name() != "token" {
+			t.Errorf("token directory holds %q after the run", e.Name())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StateDir, stateFile)); err != nil {
+		t.Error("the loop's state is not in squawk's own volume")
+	}
+}
+
+// Item 14 and C3: the start line carries both versions and last_success,
+// which survives a restart.
+func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
+	h := newHarness(t)
+	h.start(testPolicy())
+	a := h.waitAttempts(1)
+	h.stop()
+	l := h.lines()
+	want(t, "first event", l[0]["event"], "start")
+	want(t, "squawk_version", l[0]["squawk_version"], logline.SquawkVersion)
+	want(t, "contract_version", l[0]["contract_version"], "1.0")
+	want(t, "first last_success", l[0]["last_success"], "none")
+	h.start(testPolicy())
+	waitFor(5*time.Second, func() bool {
+		n := 0
+		for _, m := range h.lines() {
+			if m["event"] == "start" {
+				n++
+			}
+		}
+		return n == 2
+	})
+	h.stop()
+	starts := 0
+	for _, m := range h.lines() {
+		if m["event"] == "start" {
+			starts++
+			if starts == 2 {
+				want(t, "last_success after restart", m["last_success"], a[0]["last_success"])
+			}
+		}
+	}
+	if starts != 2 {
+		t.Fatalf("%d start lines, want 2", starts)
+	}
+}
+
+// C3: every line kind appears with exactly its fields (CheckLines runs at
+// every harness's end; this test makes each kind appear).
+func TestEveryLineKind(t *testing.T) {
+	h := newHarness(t)
+	var calls atomic.Int32
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		switch {
+		case n == 1:
+			h.success(1)(w, r)
+		case n == 2:
+			answer(400, "application/json", `{"error":"invalid_grant"}`)(w, r)
+		default:
+			w.WriteHeader(500)
+		}
+	})
+	p := testPolicy()
+	p.Floor = 50 * time.Millisecond
+	h.start(p)
+	waitFor(5*time.Second, func() bool {
+		for _, m := range h.lines() {
+			if m["event"] == "token_removed" {
+				return true
+			}
+		}
+		return false
+	})
+	_ = os.Remove(h.cfg.Assertion)
+	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "no_token_file" })
+	h.stop()
+	h.logger.ConfigRefused(logline.ConfigExpectedSubject)
+	kinds := map[string]bool{}
+	for _, m := range h.lines() {
+		k, _ := m["event"].(string)
+		if k == "attempt" {
+			k += "/" + m["outcome"].(string)
+			if fc, ok := m["failure_class"].(string); ok {
+				k += "/" + fc
+			}
+		}
+		kinds[k] = true
+	}
+	for _, k := range []string{"start", "config_refused", "attempt/success", "attempt/failure/http_error", "attempt/failure/no_token_file", "token_removed", "stop"} {
+		if !kinds[k] {
+			t.Errorf("no %s line", k)
+		}
+	}
+}
+
+// C4: no interval between attempts exceeds five minutes, jitter included.
+func TestNoIntervalOverFiveMinutes(t *testing.T) {
+	p := DefaultPolicy
+	rng := mrand.New(mrand.NewPCG(1, 2))
+	for i := 0; i < 200000; i++ {
+		r := rng.Float64()
+		life := time.Duration(rng.Int64N(int64(48 * time.Hour)))
+		if d := p.afterSuccess(life, r); d > MaxInterval || d < 0 {
+			t.Fatalf("afterSuccess(%v, %v) = %v", life, r, d)
+		}
+		if d := p.afterFailure(rng.IntN(1000), r); d > MaxInterval || d < 0 {
+			t.Fatalf("afterFailure = %v", d)
+		}
+	}
+	for _, r := range []float64{0, 0.5, math.Nextafter(1, 0)} {
+		if d := p.afterSuccess(24*time.Hour, r); d > MaxInterval || d < MaxInterval*9/10 {
+			t.Errorf("afterSuccess(24h, %v) = %v, want within the last tenth below 5 min", r, d)
+		}
+		if d := p.afterFailure(1<<20, r); d > MaxInterval {
+			t.Errorf("afterFailure(huge, %v) = %v", r, d)
+		}
+	}
+	h := newHarness(t)
+	h.setHandler(h.success(86400))
+	h.start(testPolicy())
+	a := h.waitAttempts(1)
+	if gap := ts(t, a[0], "next_attempt").Sub(ts(t, a[0], "time")); gap > MaxInterval {
+		t.Errorf("next trade in %v after expires_in one day", gap)
+	}
+}
+
+// The configuration: each missing or malformed value refuses the start and
+// is named by its item only.
+func TestConfigRefused(t *testing.T) {
+	h := newHarness(t)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: randomBytes(t, 32)})
+	write := func(name string, data []byte) string {
+		p := filepath.Join(h.dir, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cases := []struct {
+		name, key, value, item string
+	}{
+		{"endpoint missing", EnvTokenEndpoint, "", "token_endpoint"},
+		{"endpoint plain http", EnvTokenEndpoint, "http://127.0.0.1:8080/realms/" + h.canary, "token_endpoint"},
+		{"endpoint no host", EnvTokenEndpoint, "https:///realms/x", "token_endpoint"},
+		{"endpoint user info", EnvTokenEndpoint, "https://" + h.canary + "@127.0.0.1/token", "token_endpoint"},
+		{"endpoint fragment", EnvTokenEndpoint, "https://127.0.0.1/token#" + h.canary, "token_endpoint"},
+		{"endpoint space", EnvTokenEndpoint, "https://127.0.0.1/a b", "token_endpoint"},
+		{"endpoint not a URL", EnvTokenEndpoint, h.canary, "token_endpoint"},
+		{"bundle missing", EnvCABundle, "", "ca_bundle"},
+		{"bundle absent file", EnvCABundle, filepath.Join(h.dir, "absent.pem"), "ca_bundle"},
+		{"bundle empty", EnvCABundle, write("empty.pem", nil), "ca_bundle"},
+		{"bundle garbage", EnvCABundle, write("garbage.pem", []byte(h.canary)), "ca_bundle"},
+		{"bundle with a key", EnvCABundle, write("key.pem", append(append([]byte{}, h.auth.PEM...), keyPEM...)), "ca_bundle"},
+		{"audience missing", EnvExpectedAudience, "", "expected_audience"},
+		{"audience with a space", EnvExpectedAudience, "a " + h.canary, "expected_audience"},
+		{"subject missing", EnvExpectedSubject, "", "expected_subject"},
+		{"subject with a newline", EnvExpectedSubject, h.canary + "\n", "expected_subject"},
+	}
+	for _, tc := range cases {
+		env := map[string]string{}
+		for k, v := range h.env {
+			env[k] = v
+		}
+		env[tc.key] = tc.value
+		h.addSecret(tc.value)
+		_, item, ok := LoadConfig(func(k string) string { return env[k] })
+		if ok || item.Code() != tc.item {
+			t.Errorf("%s: ok=%v item=%q, want refused %q", tc.name, ok, item.Code(), tc.item)
+		}
+		h.logger.ConfigRefused(item)
+	}
+	if _, _, ok := LoadConfig(func(k string) string { return h.env[k] }); !ok {
+		t.Error("the harness's own configuration is refused")
+	}
+}
+
+func randomBytes(t *testing.T, n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// The positive control: a canary routed around the log guard (written to
+// the log's writer directly, not through logline) must fail the same check
+// every test applies, and so must a line with a field outside its kind's set.
+func TestCanaryCheckPositiveControl(t *testing.T) {
+	h := newHarness(t)
+	tok := h.writeAssertion(h.goodClaims())
+	h.start(testPolicy())
+	h.waitAttempts(1)
+	h.stop()
+	clean := h.log.Bytes()
+
+	rec := &testauth.Recorder{}
+	testauth.CheckNoSecrets(rec, "log", clean, h.allSecrets())
+	if len(rec.Failures) != 0 {
+		t.Fatal("the clean log already fails the check")
+	}
+	for _, leak := range []string{
+		h.canary,                   // a configuration value's canary
+		strings.Split(tok, ".")[1], // the assertion's claims part
+		h.env[EnvExpectedSubject],  // a configuration value
+		filepath.Base(h.cfg.Token), // too short to be a secret: must not fail
+	} {
+		rec := &testauth.Recorder{}
+		bypassed := append(append([]byte{}, clean...), []byte(`{"time":"x","event":"attempt","detail":"`+leak+`"}`+"\n")...)
+		testauth.CheckNoSecrets(rec, "log", bypassed, h.allSecrets())
+		short := leak == filepath.Base(h.cfg.Token)
+		if short && len(rec.Failures) != 0 {
+			t.Errorf("the check fails on a non-secret string")
+		}
+		if !short && len(rec.Failures) == 0 {
+			t.Error("a canary routed around the log guard was not detected")
+		}
+	}
+	rec = &testauth.Recorder{}
+	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.0","last_success":"none","detail":"x"}`+"\n")...))
+	if len(rec.Failures) == 0 {
+		t.Error("a line with an extra field was not detected")
+	}
+}
+
+// Every output squawk writes goes through logline, so no package but
+// logline formats output: a source rule, kept with its own positive control.
+func TestSourceRules(t *testing.T) {
+	forbidden := []string{
+		"Insecure" + "SkipVerify", "SystemCert" + "Pool", "net." + "Listen", "Listen" + "Packet",
+		"ListenAnd" + "Serve", "http." + "Serve", "golang.org" + "/x/", "os." + "Stderr", "fmt" + ".",
+		`"lo` + `g"`, `"log` + `/slog"`, "print" + "ln(", "httputil", "unsafe" + ".", "os/" + "exec",
+	}
+	scan := func(name, src string) []string {
+		var hits []string
+		for _, f := range forbidden {
+			if strings.Contains(src, f) {
+				hits = append(hits, name+": "+f)
+			}
+		}
+		if strings.Contains(src, "os."+"Stdout") && !strings.HasSuffix(name, filepath.Join("cmd", "squawk", "main.go")) {
+			hits = append(hits, name+": os."+"Stdout")
+		}
+		return hits
+	}
+	if len(scan("control.go", "tls.Config{"+"Insecure"+"SkipVerify: true}")) == 0 {
+		t.Fatal("the source rule does not detect its own positive control")
+	}
+	root := filepath.Join("..", "..")
+	n := 0
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == "testauth" || strings.HasPrefix(d.Name(), ".")) && path != root {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		n++
+		for _, hit := range scan(path, string(src)) {
+			t.Errorf("forbidden in non-test source: %s", hit)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 8 {
+		t.Fatalf("scanned %d source files, want all of them", n)
+	}
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(mod), "require") {
+		t.Error("go.mod requires a module: the standard library only")
+	}
+}
