@@ -819,10 +819,19 @@ func TestProbes(t *testing.T) {
 }
 
 // Item 10: liveness holds while a request hangs (it never depends on the
-// endpoint).
+// endpoint): the request is shown in flight at every sample, and the attempt
+// then ends as a timeout.
 func TestLivenessHoldsWhileEndpointHangs(t *testing.T) {
 	h := newHarness(t)
+	entered := make(chan time.Time, 8)
+	var inFlight atomic.Int32
 	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		inFlight.Add(1)
+		defer inFlight.Add(-1)
+		select {
+		case entered <- time.Now():
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 		case <-time.After(5 * time.Second):
@@ -831,13 +840,36 @@ func TestLivenessHoldsWhileEndpointHangs(t *testing.T) {
 	p := testPolicy()
 	p.RequestTimeout = 1500 * time.Millisecond
 	h.start(p)
-	end := time.Now().Add(3 * time.Second)
-	time.Sleep(100 * time.Millisecond)
-	for time.Now().Before(end) {
+	var held time.Time
+	select {
+	case held = <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request reached the endpoint")
+	}
+	samples := 0
+	for time.Since(held) < 1200*time.Millisecond {
+		if inFlight.Load() != 1 {
+			t.Fatalf("the request was not in flight at sample %d", samples)
+		}
 		if ok, _ := Check(ProbeLiveness, h.cfg.Paths, p, time.Now()); !ok {
 			t.Fatal("liveness failed while the endpoint hung")
 		}
+		samples++
 		time.Sleep(50 * time.Millisecond)
+	}
+	if samples < 10 {
+		t.Errorf("%d liveness samples while the request was held, want at least 10", samples)
+	}
+	a := h.waitAttempts(1)[0]
+	want(t, "failure_class", a["failure_class"], "timeout")
+	if _, ok := a["http_status"]; ok {
+		t.Error("http_status on a timed-out request")
+	}
+	if took := ts(t, a, "time").Sub(held); took < p.RequestTimeout-100*time.Millisecond {
+		t.Errorf("the timeout was logged %v after the request began, want about %v", took, p.RequestTimeout)
+	}
+	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, p, time.Now()); !ok {
+		t.Error("liveness failed after the timeout")
 	}
 }
 
