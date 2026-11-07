@@ -16,8 +16,11 @@ func socketsSupported() bool { return true }
 // LISTEN, UDP bound with no peer, Unix sockets accepting connections, and
 // any raw socket. It matches the socket inodes in /proc/<pid>/fd against the
 // namespace's tables in /proc/<pid>/net.
-func listeningSockets(pid int) (int, error) {
-	base := filepath.Join("/proc", strconv.Itoa(pid))
+func listeningSockets(pid int) (int, error) { return listeningSocketsAt("/proc", pid) }
+
+// listeningSocketsAt is listeningSockets reading a proc tree at root.
+func listeningSocketsAt(root string, pid int) (int, error) {
+	base := filepath.Join(root, strconv.Itoa(pid))
 	fds, err := os.ReadDir(filepath.Join(base, "fd"))
 	if err != nil {
 		return 0, err

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,8 +26,13 @@ import (
 
 var binary string
 
-// TestMain builds the static binary the process tests run.
+// TestMain builds the static binary the process tests run. Run with
+// SQUAWK_TEST_LISTEN set, the test binary is instead the socket check's
+// control child (listenChild).
 func TestMain(m *testing.M) {
+	if kind := os.Getenv("SQUAWK_TEST_LISTEN"); kind != "" {
+		os.Exit(listenChild(kind))
+	}
 	dir, err := os.MkdirTemp("", "squawk-bin-")
 	if err != nil {
 		panic(err)
@@ -164,6 +171,124 @@ func (p *proc) probe(kind string) (int, string) {
 	return code, out.String()
 }
 
+// listenChild is the socket check's control: it holds one listening socket
+// of the given kind ("none": no socket), says "ready", and exits when its
+// standard input closes.
+func listenChild(kind string) int {
+	var c io.Closer
+	var err error
+	switch kind {
+	case "tcp":
+		c, err = net.Listen("tcp", "127.0.0.1:0")
+	case "udp":
+		c, err = net.ListenPacket("udp", "127.0.0.1:0")
+	case "unix":
+		c, err = net.Listen("unix", os.Getenv("SQUAWK_TEST_SOCKET"))
+	case "none":
+	default:
+		return 3
+	}
+	if err != nil {
+		return 3
+	}
+	if c != nil {
+		defer c.Close()
+	}
+	_, _ = os.Stdout.WriteString("ready\n")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	return 0
+}
+
+// errorReporter is what the socket assertion reports to: the test, or a
+// testauth.Recorder in its controls.
+type errorReporter interface {
+	Errorf(format string, args ...any)
+}
+
+// socketSampler inspects the watched process's listening sockets every few
+// milliseconds until finished. Every listening-socket check, the controls'
+// included, goes through it and its check.
+type socketSampler struct {
+	inspect   func(int) (int, error)
+	mu        sync.Mutex
+	pid       int  // the watched process; 0: none
+	exiting   bool // the watched process was told to exit
+	samples   int
+	listeners int
+	errs      []string
+	stop      chan struct{}
+	done      chan struct{}
+}
+
+func startSocketSampler(inspect func(int) (int, error)) *socketSampler {
+	s := &socketSampler{inspect: inspect, stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for {
+			select {
+			case <-s.stop:
+				return
+			default:
+			}
+			s.sample()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	return s
+}
+
+func (s *socketSampler) sample() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pid == 0 {
+		return
+	}
+	n, err := s.inspect(s.pid)
+	if err == nil {
+		s.samples++
+		s.listeners += n
+	}
+}
+
+// watch points the sampler at pid (0: none). No inspection is in progress
+// when it returns.
+func (s *socketSampler) watch(pid int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pid, s.exiting = pid, false
+}
+
+// exit marks the watched process as told to exit.
+func (s *socketSampler) exit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.exiting = true
+}
+
+func (s *socketSampler) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.samples
+}
+
+func (s *socketSampler) finish() {
+	close(s.stop)
+	<-s.done
+}
+
+// check is the assertion: at least min samples, and no listening socket in
+// any of them.
+func (s *socketSampler) check(t errorReporter, min int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.samples < min {
+		t.Errorf("only %d socket samples", s.samples)
+	}
+	if s.listeners != 0 {
+		t.Errorf("a listening socket was held in %d samples", s.listeners)
+	}
+}
+
 func waitFor(d time.Duration, cond func() bool) bool {
 	end := time.Now().Add(d)
 	for time.Now().Before(end) {
@@ -189,27 +314,8 @@ func TestProcessLifecycle(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var pid atomic.Int64
-	pid.Store(int64(cmd.Process.Pid))
-	stopSampling := make(chan struct{})
-	var samples, listeners atomic.Int32
-	sampled := make(chan struct{})
-	go func() {
-		defer close(sampled)
-		for {
-			select {
-			case <-stopSampling:
-				return
-			default:
-			}
-			n, err := listeningSockets(int(pid.Load()))
-			if err == nil {
-				samples.Add(1)
-				listeners.Add(int32(n))
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
+	sockets := startSocketSampler(listeningSockets)
+	sockets.watch(cmd.Process.Pid)
 	token := p.env["SQUAWK_TOKEN_PATH"]
 	if !waitFor(10*time.Second, func() bool { _, err := os.Stat(token); return err == nil }) {
 		t.Fatal("no token file")
@@ -223,6 +329,7 @@ func TestProcessLifecycle(t *testing.T) {
 	p.writeAssertion(p.claims("https://issuer.example.com/realms/other"))
 	p.setHandler(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
 	// The loop re-trades only after the floor; restart it to attempt now.
+	sockets.exit()
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	_ = cmd.Wait()
 	cmd2 := p.command(p.env)
@@ -230,15 +337,16 @@ func TestProcessLifecycle(t *testing.T) {
 	if err := cmd2.Start(); err != nil {
 		t.Fatal(err)
 	}
-	pid.Store(int64(cmd2.Process.Pid))
+	sockets.watch(cmd2.Process.Pid)
 	waitFor(10*time.Second, func() bool { return strings.Contains(string(p.stdout.Bytes()), `"audience_mismatch"`) })
 	if code, out := p.probe("readiness"); code != 1 || out != "audience_mismatch\n" {
 		t.Errorf("readiness with a wrong audience = %d %q", code, out)
 	}
-	if n, err := listeningSockets(int(pid.Load())); err == nil && n != 0 {
+	if n, err := listeningSockets(cmd2.Process.Pid); err == nil && n != 0 {
 		t.Errorf("the second process holds %d listening sockets", n)
 	}
 	time.Sleep(200 * time.Millisecond)
+	sockets.exit()
 	if err := cmd2.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -253,18 +361,12 @@ func TestProcessLifecycle(t *testing.T) {
 		_ = cmd2.Process.Kill()
 		t.Fatal("no exit within 5 s of SIGTERM")
 	}
-	close(stopSampling)
-	<-sampled
+	sockets.finish()
 	if stderr.Len() != 0 {
 		t.Errorf("squawk wrote %d bytes to standard error", stderr.Len())
 	}
 	if socketsSupported() {
-		if samples.Load() < 10 {
-			t.Errorf("only %d socket samples", samples.Load())
-		}
-		if listeners.Load() != 0 {
-			t.Errorf("squawk held a listening socket in %d samples", listeners.Load())
-		}
+		sockets.check(t, 10)
 	}
 	lines := testauth.Lines(t, p.stdout.Bytes())
 	if len(lines) < 4 {
@@ -283,20 +385,141 @@ func TestProcessLifecycle(t *testing.T) {
 	}
 }
 
-// The positive control for the socket check: this test process's own
-// listener is found.
+// The positive control for the socket check: a child process holding one
+// listening socket of each kind goes through the same sampler and assertion
+// as squawk's process, and must be rejected; a child holding none must not.
+// And the check fails closed on what it cannot read.
 func TestListeningSocketCheckPositiveControl(t *testing.T) {
 	if !socketsSupported() {
 		t.Skip("the listening-socket check reads /proc (Linux only); CI runs it")
 	}
-	srv := httptest.NewServer(http.NotFoundHandler())
-	defer srv.Close()
-	n, err := listeningSockets(os.Getpid())
-	if err != nil {
+	t.Run("unreadable tables and descriptors", checkSocketCheckFailsClosed)
+	for _, kind := range []string{"tcp", "udp", "unix", "none"} {
+		t.Run(kind, func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "sq")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			child := exec.Command(os.Args[0])
+			child.Env = []string{"SQUAWK_TEST_LISTEN=" + kind, "SQUAWK_TEST_SOCKET=" + filepath.Join(dir, "s")}
+			stdin, err := child.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := child.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := child.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+				_ = child.Process.Kill()
+				_ = child.Wait()
+				t.Fatalf("the control child did not start: %q %v", line, err)
+			}
+			sockets := startSocketSampler(listeningSockets)
+			sockets.watch(child.Process.Pid)
+			waitFor(5*time.Second, func() bool { return sockets.count() >= 10 })
+			sockets.exit()
+			_ = stdin.Close()
+			if err := child.Wait(); err != nil {
+				t.Errorf("the control child: %v", err)
+			}
+			sockets.finish()
+			rec := &testauth.Recorder{}
+			sockets.check(rec, 10)
+			if kind == "none" {
+				if len(rec.Failures) != 0 {
+					t.Errorf("a child with no socket was rejected: %v", rec.Failures)
+				}
+				return
+			}
+			if sockets.listeners == 0 || len(rec.Failures) == 0 {
+				t.Errorf("a child listening on %s was not rejected (%d samples)", kind, sockets.samples)
+			}
+		})
+	}
+}
+
+// checkSocketCheckFailsClosed: an unreadable or missing table, or a
+// descriptor that cannot be read, is an error, never a clean sample. The
+// proc tree here is one made by the test.
+func checkSocketCheckFailsClosed(t *testing.T) {
+	const pid = 4242
+	root := t.TempDir()
+	base := filepath.Join(root, "4242")
+	for _, d := range []string{"fd", "net"} {
+		if err := os.MkdirAll(filepath.Join(base, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("socket:[777]", filepath.Join(base, "fd", "3")); err != nil {
 		t.Fatal(err)
 	}
-	if n == 0 {
-		t.Fatal("the check did not find this process's listening socket")
+	inet := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	tables := map[string]string{
+		"tcp":  inet + "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 777 1 0000000000000000 100 0 0 10 0\n",
+		"tcp6": inet, "udp": inet, "udp6": inet, "raw": inet, "raw6": inet,
+		"unix": "Num       RefCount Protocol Flags    Type St Inode Path\n",
+	}
+	write := func() {
+		for name, body := range tables {
+			p := filepath.Join(base, "net", name)
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write()
+	if n, err := listeningSocketsAt(root, pid); err != nil || n != 1 {
+		t.Fatalf("the readable copy: %d, %v; want 1 listener", n, err)
+	}
+	if err := os.Remove(filepath.Join(base, "net", "udp6")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := listeningSocketsAt(root, pid); err == nil {
+		t.Errorf("a missing table gave a clean sample (%d)", n)
+	}
+	write()
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(filepath.Join(base, "net", "tcp"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := listeningSocketsAt(root, pid); err == nil {
+			t.Errorf("an unreadable table gave a clean sample (%d)", n)
+		}
+		write()
+	}
+	if err := os.WriteFile(filepath.Join(base, "fd", "4"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := listeningSocketsAt(root, pid); err == nil {
+		t.Errorf("a descriptor that is not a link gave a clean sample (%d)", n)
+	}
+}
+
+// The sampler fails closed: a failed inspection of a process that was not
+// told to exit fails the assertion, even when enough others succeed.
+func TestSocketSamplerRejectsInspectionErrors(t *testing.T) {
+	var calls atomic.Int32
+	sockets := startSocketSampler(func(int) (int, error) {
+		if calls.Add(1)%2 == 0 {
+			return 0, errors.New("unreadable")
+		}
+		return 0, nil
+	})
+	sockets.watch(1)
+	waitFor(5*time.Second, func() bool { return sockets.count() >= 10 })
+	sockets.finish()
+	rec := &testauth.Recorder{}
+	sockets.check(rec, 10)
+	if len(rec.Failures) == 0 {
+		t.Error("failed inspections were dropped and the samples passed")
 	}
 }
 

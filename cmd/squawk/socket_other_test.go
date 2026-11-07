@@ -9,3 +9,7 @@ import "errors"
 func socketsSupported() bool { return false }
 
 func listeningSockets(int) (int, error) { return 0, errors.New("not supported on this system") }
+
+func listeningSocketsAt(string, int) (int, error) {
+	return 0, errors.New("not supported on this system")
+}
