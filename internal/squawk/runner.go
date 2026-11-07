@@ -2,6 +2,8 @@ package squawk
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -75,8 +77,10 @@ func (r *Runner) Run(ctx context.Context) {
 	next := r.now()
 	for {
 		now := r.now()
-		if r.st.TokenExpiry != 0 && !now.Before(fromMS(r.st.TokenExpiry)) {
-			r.removeToken()
+		// At its expiry the token is removed; a removal that fails leaves the
+		// expiry pending, and it is tried again at every tick until the file
+		// is gone.
+		if r.st.TokenExpiry != 0 && !now.Before(fromMS(r.st.TokenExpiry)) && r.removeToken() {
 			r.st.TokenExpiry, r.st.FreshUntil = 0, 0
 			r.Log.TokenRemoved(fromMS(r.st.LastSuccess))
 		}
@@ -111,8 +115,12 @@ func (r *Runner) Run(ctx context.Context) {
 	r.Log.Stop(fromMS(r.st.LastSuccess))
 }
 
-// removeToken removes the token file; an absent file is not an error.
-func (r *Runner) removeToken() { _ = os.Remove(r.Cfg.Token) }
+// removeToken removes the token file and reports whether it is gone (an
+// absent file counts as removed).
+func (r *Runner) removeToken() bool {
+	err := os.Remove(r.Cfg.Token)
+	return err == nil || errors.Is(err, fs.ErrNotExist)
+}
 
 // attempt runs one attempt and returns when the next is due. done is true
 // when ctx ended during the attempt; nothing is logged for it.

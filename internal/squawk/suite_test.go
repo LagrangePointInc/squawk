@@ -589,6 +589,91 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	}
 }
 
+// Item 9: a removal at expiry that fails is not reported as done; the expiry
+// stays pending and the removal is tried again until the file is gone.
+func TestOutageRemovalRetriedUntilDone(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipped as root: a read-only directory does not stop root removing")
+	}
+	h := newHarness(t)
+	var calls atomic.Int32
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			h.success(2)(w, r)
+			return
+		}
+		answer(503, "text/html", "<html>"+h.canary+"</html>")(w, r)
+	})
+	p := testPolicy()
+	p.Floor = 100 * time.Millisecond
+	p.BackoffBase, p.BackoffCap = 50*time.Millisecond, 100*time.Millisecond
+	h.start(p)
+	a := h.waitAttempts(1)
+	want(t, "outcome", a[0]["outcome"], "success")
+	expiry := ts(t, a[0], "time").Add(2 * time.Second)
+	dir := filepath.Dir(h.cfg.Token)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	removed := func() int {
+		n := 0
+		for _, m := range h.lines() {
+			if m["event"] == "token_removed" {
+				n++
+			}
+		}
+		return n
+	}
+	// Well past the expiry, with the loop ticking every 10 ms, the removal
+	// has failed many times.
+	time.Sleep(time.Until(expiry) + 500*time.Millisecond)
+	before := len(h.attempts())
+	if n := removed(); n != 0 {
+		t.Errorf("%d token_removed lines while the token file could not be removed", n)
+	}
+	if _, err := os.Stat(h.cfg.Token); err != nil {
+		t.Fatal("the token file is gone though its directory is read-only")
+	}
+	if st, _ := loadState(h.cfg.StateDir); st.TokenExpiry == 0 {
+		t.Error("the expiry is no longer pending after a failed removal")
+	}
+	if ok, _ := h.probe(ProbeStartup); ok {
+		t.Error("startup passes with an expired token on disk")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	restored := time.Now()
+	if !waitFor(5*time.Second, func() bool { return removed() == 1 }) {
+		t.Fatal("no token_removed line after the directory became writable")
+	}
+	if _, err := os.Stat(h.cfg.Token); err == nil {
+		t.Error("the token file still exists after token_removed")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := removed(); n != 1 {
+		t.Errorf("%d token_removed lines, want 1", n)
+	}
+	for _, m := range h.lines() {
+		if m["event"] == "token_removed" {
+			if at := ts(t, m, "time"); at.Before(restored.Add(-2 * time.Millisecond)) {
+				t.Errorf("token_removed at %v, before the removal could succeed at %v", at, restored)
+			}
+			want(t, "last_success", m["last_success"], a[0]["last_success"])
+		}
+	}
+	if st, _ := loadState(h.cfg.StateDir); st.TokenExpiry != 0 {
+		t.Error("the expiry is still pending after the removal")
+	}
+	if len(h.attempts()) <= before {
+		t.Error("no attempts during the outage after the expiry")
+	}
+	if ok, _ := h.probe(ProbeReadiness); !ok {
+		t.Error("readiness fell when the token was removed during an outage (C2)")
+	}
+}
+
 // Item 10 (with C2): the probes.
 func TestProbes(t *testing.T) {
 	h := newHarness(t)
