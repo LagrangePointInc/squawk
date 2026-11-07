@@ -215,13 +215,47 @@ func testPolicy() Policy {
 // start writes the start line and runs the loop, as the binary does.
 func (h *harness) start(p Policy) {
 	h.t.Helper()
+	h.run(&Runner{Cfg: h.cfg, Policy: p, Log: h.logger})
+}
+
+// run writes the start line through r's logger and runs r until stop.
+func (h *harness) run(r *Runner) {
+	h.t.Helper()
 	h.stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel, h.done = cancel, make(chan struct{})
-	h.logger.Start(LastSuccessFromState(h.cfg.StateDir))
-	r := &Runner{Cfg: h.cfg, Policy: p, Log: h.logger}
+	r.Log.Start(LastSuccessFromState(h.cfg.StateDir))
 	done := h.done
 	go func() { r.Run(ctx); close(done) }()
+}
+
+// fakeClock is a clock that moves only when advanced. Its After advances it
+// by the wait and fires at once, so a loop driven by it runs through
+// minutes of its own time in milliseconds, deterministically.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{t: time.Now()} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+	return c.t
+}
+
+func (c *fakeClock) After(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	ch <- c.Advance(d)
+	return ch
 }
 
 func (h *harness) stop() {

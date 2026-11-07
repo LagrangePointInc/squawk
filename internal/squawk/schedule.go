@@ -2,7 +2,8 @@ package squawk
 
 import "time"
 
-// MaxInterval bounds the time between two attempts, jitter included.
+// MaxInterval bounds the time between two attempts, jitter included: between
+// their starts and between their attempt lines.
 const MaxInterval = 5 * time.Minute
 
 // Policy holds the loop's timings. DefaultPolicy is what the binary uses;
@@ -34,11 +35,31 @@ var DefaultPolicy = Policy{
 	RequestTimeout: 30 * time.Second,
 }
 
-// capInterval keeps d at or under MaxInterval; a value over it is drawn
-// from the last tenth below MaxInterval, so pods at the cap still spread.
-func capInterval(d time.Duration, r float64) time.Duration {
-	if d > MaxInterval {
-		d = MaxInterval - time.Duration(float64(MaxInterval)*0.1*r)
+// scheduleSlack is kept back from MaxInterval for the token write, the log
+// line and the loop's wake-up, which the request bound does not cover.
+const scheduleSlack = time.Second
+
+// maxWait is the longest time from one attempt's start to the next's:
+// MaxInterval less the request bound and scheduleSlack. Each attempt's line
+// is written at most a request bound and the slack after its start, so
+// consecutive starts and consecutive attempt lines both stay within
+// MaxInterval, jitter included.
+func (p Policy) maxWait() time.Duration {
+	d := MaxInterval - p.RequestTimeout - scheduleSlack
+	if d < 0 {
+		d = 0
+	}
+	return d
+}
+
+// capInterval keeps d at or under limit; a value over it is drawn from the
+// last tenth below limit, so pods at the cap still spread.
+func capInterval(d, limit time.Duration, r float64) time.Duration {
+	if limit < 0 {
+		limit = 0
+	}
+	if d > limit {
+		d = limit - time.Duration(float64(limit)*0.1*r)
 	}
 	if d < 0 {
 		d = 0
@@ -46,21 +67,27 @@ func capInterval(d time.Duration, r float64) time.Duration {
 	return d
 }
 
+// nextAttempt is when the attempt that started at start and ended at end is
+// followed: wait d after end, but never later than maxWait after start.
+func (p Policy) nextAttempt(start, end time.Time, d time.Duration, r float64) time.Time {
+	return end.Add(capInterval(d, p.maxWait()-end.Sub(start), r))
+}
+
 // afterSuccess is the wait before the next trade after a success: a fraction
-// of expires_in with jitter, no less than the floor, no more than
-// MaxInterval. r is uniform in [0, 1).
+// of expires_in with jitter, no less than the floor, no more than maxWait.
+// r is uniform in [0, 1).
 func (p Policy) afterSuccess(expiresIn time.Duration, r float64) time.Duration {
 	f := p.Fraction + p.Jitter*(2*r-1)
 	d := time.Duration(float64(expiresIn) * f)
 	if d < p.Floor {
 		d = p.Floor
 	}
-	return capInterval(d, r)
+	return capInterval(d, p.maxWait(), r)
 }
 
 // afterFailure is the wait after the n-th consecutive failure (n from 0):
 // BackoffBase doubled n times up to BackoffCap, with jitter, no more than
-// MaxInterval.
+// maxWait.
 func (p Policy) afterFailure(n int, r float64) time.Duration {
 	d := p.BackoffBase
 	for i := 0; i < n && d < p.BackoffCap; i++ {
@@ -70,7 +97,7 @@ func (p Policy) afterFailure(n int, r float64) time.Duration {
 		d = p.BackoffCap
 	}
 	d = time.Duration(float64(d) * (1 + p.BackoffJitter*(2*r-1)))
-	return capInterval(d, r)
+	return capInterval(d, p.maxWait(), r)
 }
 
 // margin is the startup margin for a token of the given life.

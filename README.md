@@ -47,7 +47,7 @@ maximum assertion age).
 |---|---|
 | Next trade after a success | 0.6 of `expires_in`, plus or minus 0.1 of it (jitter), at least 10 s |
 | Back-off after the n-th consecutive failure | 1 s doubled n times, at most 240 s, then plus or minus 25 % |
-| Longest interval between attempts | 5 minutes, jitter included (a longer value is drawn from the last tenth below 5 minutes) |
+| Longest interval between attempts | 5 minutes, jitter included, between attempt starts and between attempt lines: an attempt starts at most 5 minutes less the request bound and 1 s after the previous one started (a longer wait is drawn from the last tenth below that) |
 | One request, connect to last byte | 30 s; redirects are not followed; no proxy is used, whatever the environment says |
 | The loop's tick (expiry check, evidence of life) | at least every 5 s |
 | Startup margin | 30 s of the token's life left, or half its life if that is less |

@@ -16,8 +16,9 @@ type Runner struct {
 	Cfg    Config
 	Policy Policy
 	Log    *logline.Logger
-	Now    func() time.Time // defaults to time.Now
-	Rand   func() float64   // uniform in [0, 1); defaults to math/rand/v2
+	Now    func() time.Time                     // defaults to time.Now
+	Rand   func() float64                       // uniform in [0, 1); defaults to math/rand/v2
+	After  func(time.Duration) <-chan time.Time // the loop's wait; defaults to a timer
 
 	client   *http.Client
 	st       state
@@ -36,6 +37,14 @@ func (r *Runner) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+func (r *Runner) after(d time.Duration) (<-chan time.Time, func()) {
+	if r.After != nil {
+		return r.After(d), func() {}
+	}
+	t := time.NewTimer(d)
+	return t.C, func() { t.Stop() }
 }
 
 func (r *Runner) rand() float64 {
@@ -88,11 +97,11 @@ func (r *Runner) Run(ctx context.Context) {
 		if wait < 0 {
 			wait = 0
 		}
-		t := time.NewTimer(wait)
+		c, stop := r.after(wait)
 		select {
 		case <-ctx.Done():
-			t.Stop()
-		case <-t.C:
+			stop()
+		case <-c:
 		}
 		if ctx.Err() != nil {
 			break
@@ -109,6 +118,7 @@ func (r *Runner) removeToken() { _ = os.Remove(r.Cfg.Token) }
 // when ctx ended during the attempt; nothing is logged for it.
 func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, done bool) {
 	var res tradeResult
+	start := r.now()
 	assertion, fc := readAssertion(&r.Cfg, now)
 	if fc == logline.NoFailure {
 		res = trade(ctx, r.client, r.Cfg.TokenEndpoint, assertion)
@@ -131,9 +141,11 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		r.st.FreshUntil = ms(end.Add(life - r.Policy.margin(life)))
 		r.failures = 0
 		a.ExpiresIn = res.expiresIn
-		next = end.Add(r.Policy.afterSuccess(life, r.rand()))
+		rnd := r.rand()
+		next = r.Policy.nextAttempt(start, end, r.Policy.afterSuccess(life, rnd), rnd)
 	} else {
-		next = end.Add(r.Policy.afterFailure(r.failures, r.rand()))
+		rnd := r.rand()
+		next = r.Policy.nextAttempt(start, end, r.Policy.afterFailure(r.failures, rnd), rnd)
 		r.failures++
 	}
 	r.st.LastFailure = fc.Code()

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -851,22 +852,33 @@ func TestEveryLineKind(t *testing.T) {
 // C4: no interval between attempts exceeds five minutes, jitter included.
 func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	p := DefaultPolicy
+	if mw := p.maxWait(); mw+p.RequestTimeout+scheduleSlack != MaxInterval || mw <= 0 {
+		t.Fatalf("maxWait %v with request bound %v leaves no room within %v", mw, p.RequestTimeout, MaxInterval)
+	}
 	rng := mrand.New(mrand.NewPCG(1, 2))
+	start := time.Now()
 	for i := 0; i < 200000; i++ {
 		r := rng.Float64()
 		life := time.Duration(rng.Int64N(int64(48 * time.Hour)))
-		if d := p.afterSuccess(life, r); d > MaxInterval || d < 0 {
+		if d := p.afterSuccess(life, r); d > p.maxWait() || d < 0 {
 			t.Fatalf("afterSuccess(%v, %v) = %v", life, r, d)
 		}
-		if d := p.afterFailure(rng.IntN(1000), r); d > MaxInterval || d < 0 {
+		if d := p.afterFailure(rng.IntN(1000), r); d > p.maxWait() || d < 0 {
 			t.Fatalf("afterFailure = %v", d)
+		}
+		// Whatever the request took (up to its bound), the next attempt
+		// starts no later than maxWait after this one started.
+		end := start.Add(time.Duration(rng.Int64N(int64(p.RequestTimeout) + 1)))
+		d := time.Duration(rng.Int64N(int64(48 * time.Hour)))
+		if next := p.nextAttempt(start, end, d, r); next.Sub(start) > p.maxWait() || next.Before(end) {
+			t.Fatalf("nextAttempt after %v, wait %v, r %v: %v after the start", end.Sub(start), d, r, next.Sub(start))
 		}
 	}
 	for _, r := range []float64{0, 0.5, math.Nextafter(1, 0)} {
-		if d := p.afterSuccess(24*time.Hour, r); d > MaxInterval || d < MaxInterval*9/10 {
-			t.Errorf("afterSuccess(24h, %v) = %v, want within the last tenth below 5 min", r, d)
+		if d := p.afterSuccess(24*time.Hour, r); d > p.maxWait() || d < p.maxWait()*9/10 {
+			t.Errorf("afterSuccess(24h, %v) = %v, want within the last tenth below %v", r, d, p.maxWait())
 		}
-		if d := p.afterFailure(1<<20, r); d > MaxInterval {
+		if d := p.afterFailure(1<<20, r); d > p.maxWait() {
 			t.Errorf("afterFailure(huge, %v) = %v", r, d)
 		}
 	}
@@ -876,6 +888,83 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	a := h.waitAttempts(1)
 	if gap := ts(t, a[0], "next_attempt").Sub(ts(t, a[0], "time")); gap > MaxInterval {
 		t.Errorf("next trade in %v after expires_in one day", gap)
+	}
+}
+
+// C4 through the loop: consecutive attempts, each against an endpoint that
+// takes the whole request bound to answer, start and log no more than five
+// minutes apart, at the jitter's extremes, both after long-lived successes
+// and at the back-off cap. The loop runs on a fake clock with the binary's
+// own policy, so the intervals are the real ones.
+func TestConsecutiveAttemptsWithinFiveMinutes(t *testing.T) {
+	cases := []struct {
+		name    string
+		success bool
+		r       float64
+		n       int
+	}{
+		{"long-lived successes, jitter low", true, 0, 6},
+		{"long-lived successes, jitter high", true, math.Nextafter(1, 0), 6},
+		{"failures at the cap, jitter low", false, 0, 14},
+		{"failures at the cap, jitter high", false, math.Nextafter(1, 0), 14},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			c := h.goodClaims()
+			c["exp"] = time.Now().Add(48 * time.Hour).Unix()
+			h.writeAssertion(c)
+			clock := newFakeClock()
+			p := DefaultPolicy
+			var mu sync.Mutex
+			var starts []time.Time
+			h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				starts = append(starts, clock.Now())
+				mu.Unlock()
+				clock.Advance(p.RequestTimeout) // the endpoint answers at the request bound
+				if tc.success {
+					h.success(86400)(w, r)
+				} else {
+					answer(500, "application/json", `{"error":"server_error"}`)(w, r)
+				}
+			})
+			h.run(&Runner{
+				Cfg: h.cfg, Policy: p, Log: logline.New(h.log, clock.Now),
+				Now: clock.Now, After: clock.After, Rand: func() float64 { return tc.r },
+			})
+			a := h.waitAttempts(tc.n)
+			h.stop()
+			a = a[:tc.n]
+			mu.Lock()
+			s := append([]time.Time(nil), starts...)
+			mu.Unlock()
+			if len(s) < tc.n {
+				t.Fatalf("%d requests for %d attempts", len(s), tc.n)
+			}
+			wantOutcome := "failure"
+			if tc.success {
+				wantOutcome = "success"
+			}
+			for i, m := range a {
+				want(t, "outcome", m["outcome"], wantOutcome)
+				// The line's time is in milliseconds, so it reads up to 1 ms short.
+				if took := ts(t, m, "time").Sub(s[i]); took < p.RequestTimeout-time.Millisecond {
+					t.Errorf("attempt %d logged %v after its request began, want the request bound %v", i, took, p.RequestTimeout)
+				}
+			}
+			if !tc.success && num(a[tc.n-1], "retry_count") < 9 {
+				t.Fatalf("retry_count %d: the back-off cap was not reached", num(a[tc.n-1], "retry_count"))
+			}
+			for i := 1; i < tc.n; i++ {
+				if d := s[i].Sub(s[i-1]); d > MaxInterval {
+					t.Errorf("attempts %d and %d started %v apart", i-1, i, d)
+				}
+				if d := ts(t, a[i], "time").Sub(ts(t, a[i-1], "time")); d > MaxInterval {
+					t.Errorf("attempt lines %d and %d are %v apart", i-1, i, d)
+				}
+			}
+		})
 	}
 }
 
