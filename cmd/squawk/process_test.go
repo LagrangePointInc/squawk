@@ -467,6 +467,7 @@ func checkSocketCheckFailsClosed(t *testing.T) {
 	write := func() {
 		for name, body := range tables {
 			p := filepath.Join(base, "net", name)
+			_ = os.Remove(p) // a table made unreadable is replaced, not rewritten
 			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
