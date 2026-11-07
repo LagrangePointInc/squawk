@@ -244,9 +244,16 @@ func (s *socketSampler) sample() {
 		return
 	}
 	n, err := s.inspect(s.pid)
-	if err == nil {
+	switch {
+	case err == nil:
 		s.samples++
 		s.listeners += n
+	case s.exiting:
+		// The process was told to exit: a failed inspection is its exit, the
+		// race this tolerates, and ends its watch.
+		s.pid = 0
+	default:
+		s.errs = append(s.errs, err.Error())
 	}
 }
 
@@ -276,11 +283,14 @@ func (s *socketSampler) finish() {
 	<-s.done
 }
 
-// check is the assertion: at least min samples, and no listening socket in
-// any of them.
+// check is the assertion: no failed inspection of a running process, at
+// least min samples, and no listening socket in any of them.
 func (s *socketSampler) check(t errorReporter, min int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, e := range s.errs {
+		t.Errorf("an inspection failed: %s", e)
+	}
 	if s.samples < min {
 		t.Errorf("only %d socket samples", s.samples)
 	}
@@ -342,8 +352,12 @@ func TestProcessLifecycle(t *testing.T) {
 	if code, out := p.probe("readiness"); code != 1 || out != "audience_mismatch\n" {
 		t.Errorf("readiness with a wrong audience = %d %q", code, out)
 	}
-	if n, err := listeningSockets(cmd2.Process.Pid); err == nil && n != 0 {
-		t.Errorf("the second process holds %d listening sockets", n)
+	if socketsSupported() {
+		if n, err := listeningSockets(cmd2.Process.Pid); err != nil {
+			t.Errorf("the second process's sockets could not be inspected: %v", err)
+		} else if n != 0 {
+			t.Errorf("the second process holds %d listening sockets", n)
+		}
 	}
 	time.Sleep(200 * time.Millisecond)
 	sockets.exit()
