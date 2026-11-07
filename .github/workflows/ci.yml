@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      GOFLAGS: -mod=mod
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Toolchain
+        run: go version && uname -m
+      - name: Standard library only
+        run: test "$(go list -m all)" = "squawk"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 -v ./...
+      - name: Static build
+        run: CGO_ENABLED=0 go build -trimpath -o dist/squawk ./cmd/squawk
+      - name: Statically linked
+        run: |
+          file -b dist/squawk
+          case "$(file -b dist/squawk)" in *"statically linked"*) ;; *) echo "not static"; exit 1 ;; esac
+          test "$(readelf -lW dist/squawk | grep -c INTERP || true)" = 0
+      - name: Image build (not pushed)
+        run: docker build -t squawk:ci .
+      - name: Image runs its version command
+        run: |
+          out="$(docker run --rm --network none --read-only squawk:ci version)"
+          echo "$out"
+          case "$out" in '{"squawk_version":"'*'","contract_version":"1.0"}') ;; *) exit 1 ;; esac
+
+  ci:
+    needs: [test]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every test job passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = "success"
