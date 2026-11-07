@@ -964,7 +964,9 @@ func TestStopLeavesNoPartialFile(t *testing.T) {
 	}
 }
 
-// Item 13: nothing but the token file is ever written to the token volume.
+// Item 13: nothing but the token file is ever written to the token volume,
+// watched through a phase of successful trades (an issued token on disk) and
+// a phase of failed ones.
 func TestTokenVolumeHoldsOnlyTheToken(t *testing.T) {
 	h := newHarness(t)
 	dir := filepath.Dir(h.cfg.Token)
@@ -972,37 +974,98 @@ func TestTokenVolumeHoldsOnlyTheToken(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var mu sync.Mutex
 	seen := map[string]bool{}
-	watch := make(chan struct{})
+	var scans atomic.Int64
+	stop, watch := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(watch)
-		end := time.Now().Add(1500 * time.Millisecond)
-		for time.Now().Before(end) {
-			entries, _ := os.ReadDir(dir)
-			for _, e := range entries {
-				seen[e.Name()] = true
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if entries, err := os.ReadDir(dir); err == nil {
+				mu.Lock()
+				for _, e := range entries {
+					seen[e.Name()] = true
+				}
+				mu.Unlock()
+				scans.Add(1)
 			}
 			time.Sleep(time.Millisecond)
 		}
 	}()
+	var outage atomic.Bool
+	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if outage.Load() {
+			answer(500, "", "")(w, r)
+			return
+		}
+		h.success(300)(w, r)
+	})
+	count := func(from int, outcome string) int {
+		n := 0
+		for _, m := range h.attempts()[from:] {
+			if m["outcome"] == outcome {
+				n++
+			}
+		}
+		return n
+	}
 	p := testPolicy()
 	p.Fraction, p.Jitter, p.Floor = 0.0001, 0, 5*time.Millisecond
 	h.start(p)
-	time.Sleep(500 * time.Millisecond)
-	h.setHandler(answer(500, "", ""))
-	time.Sleep(500 * time.Millisecond)
+	if !waitFor(5*time.Second, func() bool { return count(0, "success") >= 3 }) {
+		t.Fatal("fewer than 3 successful attempts")
+	}
+	issued := func() bool {
+		data, err := os.ReadFile(h.cfg.Token)
+		if err != nil {
+			return false
+		}
+		for _, s := range h.allSecrets() {
+			if strings.HasPrefix(s, "at.") && s == string(data) {
+				return true
+			}
+		}
+		return false
+	}
+	if !issued() {
+		t.Fatal("no issued token on disk after the successful attempts")
+	}
+	successScans := scans.Load()
+	if successScans == 0 {
+		t.Fatal("the watcher did not scan the volume during the successful attempts")
+	}
+	outage.Store(true)
+	from := len(h.attempts())
+	if !waitFor(5*time.Second, func() bool { return count(from, "failure") >= 3 }) {
+		t.Fatal("fewer than 3 failed attempts during the outage")
+	}
+	if scans.Load() <= successScans {
+		t.Error("the watcher did not scan the volume during the outage")
+	}
+	close(stop)
 	<-watch
 	h.stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if !seen["token"] {
+		t.Error("the watcher never saw the token file")
+	}
 	for name := range seen {
 		if name != "token" && name != filepath.Base(stale) && !strings.HasPrefix(name, tempPrefix) {
 			t.Errorf("token directory held %q", name)
 		}
 	}
 	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if e.Name() != "token" {
-			t.Errorf("token directory holds %q after the run", e.Name())
-		}
+	if len(entries) != 1 || entries[0].Name() != "token" {
+		t.Errorf("token directory holds %d entries after the run, want the token file only", len(entries))
+	}
+	if !issued() {
+		t.Error("the token file does not hold an issued token after the outage")
 	}
 	if _, err := os.Stat(filepath.Join(h.cfg.StateDir, stateFile)); err != nil {
 		t.Error("the loop's state is not in squawk's own volume")
