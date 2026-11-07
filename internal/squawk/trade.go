@@ -1,0 +1,163 @@
+package squawk
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"squawk/internal/logline"
+)
+
+const maxBodyLen = 64 << 10
+
+// The request's three parameters (the only ones sent).
+const (
+	grantType           = "client_credentials"
+	clientAssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+)
+
+// tradeResult is the outcome of one request. Only token carries text from
+// the endpoint, and it goes to the token file and nowhere else.
+type tradeResult struct {
+	token     string
+	expiresIn int64
+	failure   logline.FailureClass
+	status    int
+	oauth     logline.OAuthError
+}
+
+// newHTTPClient builds the client for the token endpoint: TLS verified
+// against the mounted bundle only, TLS 1.2 or later, no proxy (environment
+// proxy settings are ignored), no redirects followed, no connection reuse.
+func newHTTPClient(roots *x509.CertPool, timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: timeout}
+	tr := &http.Transport{
+		Proxy:                  nil,
+		DialContext:            dialer.DialContext,
+		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:    timeout,
+		ResponseHeaderTimeout:  timeout,
+		DisableKeepAlives:      true,
+		ForceAttemptHTTP2:      true,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// trade sends the one request the endpoint documents: a form POST of
+// grant_type, client_assertion_type and client_assertion; no client_id, no
+// secret, no Authorization header.
+func trade(ctx context.Context, client *http.Client, endpoint, assertion string) tradeResult {
+	form := url.Values{}
+	form.Set("grant_type", grantType)
+	form.Set("client_assertion_type", clientAssertionType)
+	form.Set("client_assertion", assertion)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return tradeResult{failure: logline.ClassConnect}
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "squawk/"+logline.SquawkVersion)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return tradeResult{failure: classifyTransport(err)}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyLen+1))
+	_ = resp.Body.Close()
+	res := tradeResult{status: resp.StatusCode}
+	if resp.StatusCode != http.StatusOK {
+		res.failure = logline.ClassHTTPError
+		res.oauth = oauthCode(body)
+		return res
+	}
+	if err != nil || len(body) > maxBodyLen {
+		res.failure = logline.ClassBadResponse
+		return res
+	}
+	var ok struct {
+		AccessToken *string      `json:"access_token"`
+		ExpiresIn   *json.Number `json:"expires_in"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.UseNumber()
+	if dec.Decode(&ok) != nil || ok.AccessToken == nil || ok.ExpiresIn == nil {
+		res.failure = logline.ClassBadResponse
+		return res
+	}
+	exp, err := ok.ExpiresIn.Int64()
+	if err != nil || exp <= 0 || !printable(*ok.AccessToken) {
+		res.failure = logline.ClassBadResponse
+		return res
+	}
+	res.token = *ok.AccessToken
+	res.expiresIn = exp
+	return res
+}
+
+func printable(s string) bool {
+	if s == "" || len(s) > maxBodyLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// oauthCode maps an error answer's "error" member to the closed list; any
+// other answer (not JSON, no member, an unlisted code) is "other".
+func oauthCode(body []byte) logline.OAuthError {
+	var e struct {
+		Error *string `json:"error"`
+	}
+	if len(body) > maxBodyLen || json.Unmarshal(body, &e) != nil || e.Error == nil {
+		return logline.OAuthOther
+	}
+	return logline.OAuthErrorFromCode(*e.Error)
+}
+
+// classifyTransport turns a transport error into a class. The error itself,
+// whose text may hold the URL, an address or a certificate's names, is
+// dropped here.
+func classifyTransport(err error) logline.FailureClass {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return logline.ClassDNS
+	}
+	var verr *tls.CertificateVerificationError
+	var uae x509.UnknownAuthorityError
+	var hne x509.HostnameError
+	var cie x509.CertificateInvalidError
+	var rhe tls.RecordHeaderError
+	var ale tls.AlertError
+	if errors.As(err, &verr) || errors.As(err, &uae) || errors.As(err, &hne) ||
+		errors.As(err, &cie) || errors.As(err, &rhe) || errors.As(err, &ale) {
+		return logline.ClassTLS
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return logline.ClassTimeout
+	}
+	var nerr net.Error
+	if errors.As(err, &nerr) && nerr.Timeout() {
+		return logline.ClassTimeout
+	}
+	return logline.ClassConnect
+}
