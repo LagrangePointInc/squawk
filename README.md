@@ -47,10 +47,10 @@ of 30 s and `E`/5 (contract H6). A trade's time is the start of its attempt.
 
 | What | Value |
 |---|---|
-| Next trade after a success | a fraction of `E` drawn between 0.5 and 0.7 (0.6 plus or minus 0.1), but no later than `E` − `M` and no later than 5 minutes less the request bound and 1 s after the trade (269 s), and no sooner than 10 s, the floor prevailing (`E` 30 s: 10 s; `E` 300 s: 150 s to 210 s; `E` 600 s: 269 s) |
+| Next trade after a success | a fraction of `E` drawn between 0.5 and 0.7 (0.6 plus or minus 0.1), but no later than `E` − `M` and no later than 5 minutes less the request bound and 10 s of reserved room after the trade (260 s), and no sooner than 10 s, the floor prevailing (`E` 30 s: 10 s; `E` 300 s: 150 s to 210 s; `E` 600 s: 260 s) |
 | Back-off after the n-th consecutive failure | 1 s doubled n times, at most 240 s, then plus or minus 25 % |
-| Longest interval between attempts | 5 minutes, jitter included, between attempt starts and between attempt lines, whatever each request takes. After a success or a failure the next attempt starts at most 5 minutes less the request bound and 1 s after the previous one started (after a failure a longer wait is drawn from the last tenth below that), so attempt lines are also at most 5 minutes apart |
-| One request, connect to last byte | 30 s; redirects are not followed; no proxy is used, whatever the environment says |
+| Longest interval between attempts | 5 minutes, jitter included, between attempt starts and between attempt lines, whatever each request takes, while squawk's own disk writes, its line and its wake-ups between two lines finish within 10 s of reserved room. After a success or a failure the next attempt starts at most 5 minutes less the request bound and the 10 s of room after the previous one started (after a failure a longer wait is drawn from the last tenth below that), so attempt lines are also at most 5 minutes apart |
+| One attempt's token read and request, connect to last byte | 30 s together, counted from the attempt's start (the request gets what the read left; a read that used it all sends no request and fails `timeout`); redirects are not followed; no proxy is used, whatever the environment says |
 | The loop's tick (expiry check, evidence of life) | at least every 5 s |
 | Startup margin | `M` of the token's life left, counted from its trade |
 | Liveness bound | the loop ticked within the last 60 s |

@@ -116,8 +116,8 @@ func (h *harness) expect(w ...testauth.Want) {
 }
 
 // checkRecords runs the schema check with the records the scenario states.
-// A scenario that ran no loop and states no record must have written no
-// line at all.
+// A scenario that ran no loop and states no record must have written
+// nothing at all: not a line, not a blank line.
 func (h *harness) checkRecords(out []byte) {
 	h.t.Helper()
 	h.checkRecordsTo(h.t, out)
@@ -130,8 +130,8 @@ func (h *harness) checkRecordsTo(t testauth.Reporter, out []byte) {
 	runs, wants := h.runs, append([]testauth.Want(nil), h.wants...)
 	h.mu.Unlock()
 	if runs == 0 && len(wants) == 0 {
-		if n := len(testauth.Lines(t, out)); n != 0 {
-			t.Errorf("a scenario that ran no loop wrote %d lines", n)
+		if len(out) != 0 {
+			t.Errorf("a scenario that ran no loop wrote %d bytes", len(out))
 		}
 		return
 	}

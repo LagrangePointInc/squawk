@@ -181,11 +181,23 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	start := r.now()
 	assertion, fc := r.read(now)
 	if fc == logline.NoFailure {
-		res = trade(ctx, r.client, r.Cfg.TokenEndpoint, assertion)
-		if ctx.Err() != nil {
-			return time.Time{}, true
+		// The read and the request share one bound from the attempt's
+		// start: the request is given only what the read has left of it,
+		// and a read that used it all sends no request (a timeout). The
+		// attempt's deadline is a child of the loop's context: a request it
+		// cuts off is a timeout failure with its line, and only the loop's
+		// own end returns without one.
+		if left := r.Policy.RequestTimeout - r.now().Sub(start); left > 0 {
+			actx, cancel := context.WithTimeout(ctx, left)
+			res = trade(actx, r.client, r.Cfg.TokenEndpoint, assertion)
+			cancel()
+			if ctx.Err() != nil {
+				return time.Time{}, true
+			}
+			fc = res.failure
+		} else {
+			fc = logline.ClassTimeout
 		}
-		fc = res.failure
 	}
 	end := r.now()
 	var life time.Duration

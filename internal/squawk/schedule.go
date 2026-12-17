@@ -3,10 +3,11 @@ package squawk
 import "time"
 
 // MaxInterval bounds the time between two attempts, jitter included: between
-// their starts and between their attempt lines, whatever each request takes
-// up to the request bound. The schedule keeps it by starting the next attempt,
-// after a success or a failure, no later than maxWait after the previous
-// attempt's start.
+// their starts and between their attempt lines, whatever each attempt's read
+// and request take up to the request bound, while squawk's own disk writes,
+// its line and its wake-ups between two lines finish within scheduleSlack.
+// The schedule keeps it by starting the next attempt, after a success or a
+// failure, no later than maxWait after the previous attempt's start.
 const MaxInterval = 5 * time.Minute
 
 // The margin (H6): M is the larger of marginMin and expires_in divided by
@@ -36,7 +37,7 @@ type Policy struct {
 	BackoffJitter  float64       // back-off varies by plus or minus this fraction
 	Tick           time.Duration // the loop wakes at least this often
 	LiveBound      time.Duration // liveness fails when the loop has not ticked for longer; above RequestTimeout
-	RequestTimeout time.Duration // bound on one request, connect to last byte
+	RequestTimeout time.Duration // bound on one attempt's token read and request together, from the attempt's start
 }
 
 // DefaultPolicy is the binary's policy. The re-trade band (0.5 to 0.7 of
@@ -53,16 +54,21 @@ var DefaultPolicy = Policy{
 	RequestTimeout: 30 * time.Second,
 }
 
-// scheduleSlack is kept back from MaxInterval for the token write, the log
-// line and the loop's wake-up, which the request bound does not cover.
-const scheduleSlack = time.Second
+// scheduleSlack is the room kept back from MaxInterval for squawk's own disk
+// writes (the lowering, token and state writes and the tick's state write),
+// its line and the loop's wake-ups, which the request bound does not cover.
+// Nothing in squawk bounds them: the ceiling holds while they finish within
+// this room, and not past it (contract H6).
+const scheduleSlack = 10 * time.Second
 
 // maxWait is the longest time from an attempt's start, a success or a
 // failure, to the next attempt's start: MaxInterval less the request bound
-// and scheduleSlack. An attempt's line is written no sooner than its start
-// and at most a request bound and the slack after it, so consecutive starts
-// and consecutive attempt lines both stay within MaxInterval, jitter
-// included, whatever each request takes.
+// and scheduleSlack. An attempt's read and request end no later than a
+// request bound after its start, and its line follows them after its own
+// writes, so consecutive starts and consecutive attempt lines both stay
+// within MaxInterval, jitter included, whatever each read and request take,
+// while squawk's own writes and wake-ups between two lines finish within
+// scheduleSlack.
 func (p Policy) maxWait() time.Duration {
 	d := MaxInterval - p.RequestTimeout - scheduleSlack
 	if d < 0 {
@@ -97,8 +103,9 @@ func (p Policy) nextAttempt(start, end time.Time, d time.Duration, r float64) ti
 // attempt, for a token of life e and a jitter draw r uniform in [0, 1). A
 // fraction of e between Fraction-Jitter and Fraction+Jitter (0.5 to 0.7),
 // but no later than e less the margin and no later than maxWait (MaxInterval
-// less the request bound and the slack, counted from the success's attempt
-// start), and no sooner than the floor, the floor prevailing if they meet.
+// less the request bound and the reserved room, counted from the success's
+// attempt start), and no sooner than the floor, the floor prevailing if they
+// meet.
 func (p Policy) afterSuccess(e time.Duration, r float64) time.Duration {
 	d := time.Duration(float64(e) * (p.Fraction + p.Jitter*(2*r-1)))
 	if limit := e - Margin(e); d > limit {
