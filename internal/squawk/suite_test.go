@@ -617,12 +617,13 @@ func TestBackoffProgressionAndCap(t *testing.T) {
 func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	h := newHarness(t)
 	var calls atomic.Int32
-	var issued atomic.Int64
+	var issued, last, started atomic.Int64
 	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
 			// The token's own expiry is counted from when the endpoint
 			// issues it; squawk counts it from the attempt's start, which is
-			// no later (after sent, below).
+			// no later: the last time the runner read before its request.
+			started.Store(last.Load())
 			issued.Store(time.Now().UnixNano())
 			h.success(2)(w, r)
 			return
@@ -632,12 +633,24 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	p := testPolicy()
 	p.Floor = 100 * time.Millisecond
 	p.BackoffBase, p.BackoffCap = 50*time.Millisecond, 100*time.Millisecond
-	sent := time.Now() // no later than the attempt's start
-	h.start(p)
+	// A time read before the loop starts is not the attempt's start: the
+	// gap between them is widened here, and the bound below is taken from
+	// the start the runner itself read (its Now seam), not from this.
+	sent := time.Now()
+	time.Sleep(300 * time.Millisecond)
+	h.run(&Runner{Cfg: h.cfg, Policy: p, Log: h.logger, Now: func() time.Time {
+		t := time.Now()
+		last.Store(t.UnixNano())
+		return t
+	}})
 	a := h.waitAttempts(1)
 	want(t, "outcome", a[0]["outcome"], "success")
+	start := time.Unix(0, started.Load())
+	if start.Sub(sent) < 300*time.Millisecond {
+		t.Fatalf("the attempt started %v after the time read before the loop, want at least 300ms", start.Sub(sent))
+	}
 	expiry := time.Unix(0, issued.Load()).Add(2 * time.Second)
-	earliest := sent.Add(2 * time.Second)
+	earliest := start.Add(2 * time.Second)
 	for time.Until(earliest) > 300*time.Millisecond {
 		if _, err := os.Stat(h.cfg.Token); err != nil {
 			t.Fatal("the token was removed before its expiry")
@@ -661,7 +674,7 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 		if m["event"] == "token_removed" {
 			at := ts(t, m, "time")
 			if at.Before(earliest.Add(-2 * time.Millisecond)) {
-				t.Errorf("removed at %v, before its life counted from the request's send %v", at, earliest)
+				t.Errorf("removed at %v, before its life counted from the attempt's start %v", at, earliest)
 			}
 			if late := at.Sub(expiry); late > p.Tick+500*time.Millisecond {
 				t.Errorf("removed %v after the token's own expiry", late)

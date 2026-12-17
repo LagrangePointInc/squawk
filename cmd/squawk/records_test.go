@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 // The process harness's schema check cannot pass vacuously: with one run's
 // records stated (a start, an attempt and a stop), empty output fails and a
 // run's output with its stop line removed fails; a test stating no record
-// fails on any output; a test stating no line fails on output that has one.
+// fails on any output; a test stating no line fails on any output that is
+// not empty, a line or a blank line.
 func TestProcessRecordsAreNotVacuous(t *testing.T) {
 	now := time.Unix(1767225600, 0)
 	var full, noStop bytes.Buffer
@@ -52,5 +54,18 @@ func TestProcessRecordsAreNotVacuous(t *testing.T) {
 	none.check(rec, nil)
 	if len(rec.Failures) != 0 {
 		t.Errorf("empty output with no line stated fails: %v", rec.Failures)
+	}
+	// "No line" means no output at all: blank lines are output.
+	for _, out := range []string{"\n", "\n\n", " \n"} {
+		blank := &records{}
+		blank.expectNoLines()
+		fails(fmt.Sprintf("output %q, no line stated", out), blank, []byte(out))
+	}
+	rec = &testauth.Recorder{}
+	empty := &records{}
+	empty.expectNoLines()
+	empty.check(rec, []byte{})
+	if len(rec.Failures) != 0 {
+		t.Errorf("empty (non-nil) output with no line stated fails: %v", rec.Failures)
 	}
 }
