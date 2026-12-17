@@ -27,8 +27,8 @@ type Runner struct {
 	failures int
 }
 
-// LastSuccessFromState reads last_success from squawk's own volume, for the
-// start line (zero when absent).
+// LastSuccessFromState reads the pod's last success from squawk's own
+// volume, for the start line (zero when absent: a new pod).
 func LastSuccessFromState(dir string) time.Time {
 	s, _ := loadState(dir)
 	return fromMS(s.LastSuccess)
@@ -143,19 +143,23 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	}
 	a := logline.Attempt{Failure: fc, HTTPStatus: res.status, OAuth: res.oauth, RetryCount: r.failures}
 	if fc == logline.NoFailure {
+		// The trade's time is the attempt's start. The margin is counted
+		// from there (no later than the endpoint counts the token's life),
+		// and the next attempt is due by H6's rule from there, so two
+		// attempts' starts are never more than MaxInterval apart. The token
+		// is removed at its life counted from the answer (no earlier than
+		// its own expiry).
 		life := time.Duration(res.expiresIn) * time.Second
-		r.st.LastSuccess = ms(end)
+		r.st.LastSuccess = ms(start)
 		r.st.TokenExpiry = ms(end.Add(life))
-		r.st.FreshUntil = ms(end.Add(life - r.Policy.margin(life)))
-		r.st.WriteFailed = false
+		r.st.FreshUntil = ms(start.Add(life - Margin(life)))
 		r.failures = 0
 		a.ExpiresIn = res.expiresIn
-		rnd := r.rand()
-		next = r.Policy.nextAttempt(start, end, r.Policy.afterSuccess(life, rnd), rnd)
-	} else {
-		if fc == logline.ClassWriteFailed {
-			r.st.WriteFailed = true
+		next = start.Add(r.Policy.afterSuccess(life, r.rand()))
+		if next.Before(end) {
+			next = end
 		}
+	} else {
 		rnd := r.rand()
 		next = r.Policy.nextAttempt(start, end, r.Policy.afterFailure(r.failures, rnd), rnd)
 		r.failures++

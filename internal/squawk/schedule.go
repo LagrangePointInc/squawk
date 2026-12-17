@@ -6,8 +6,24 @@ import "time"
 // their starts and between their attempt lines.
 const MaxInterval = 5 * time.Minute
 
+// The margin (H6): M is the larger of marginMin and expires_in divided by
+// marginDivisor. A token is current with the margin while at least M of its
+// life, counted from its trade, is left.
+const (
+	marginMin     = 30 * time.Second
+	marginDivisor = 5
+)
+
+// Margin is the margin M for a token of life e.
+func Margin(e time.Duration) time.Duration {
+	if m := e / marginDivisor; m > marginMin {
+		return m
+	}
+	return marginMin
+}
+
 // Policy holds the loop's timings. DefaultPolicy is what the binary uses;
-// tests shorten the timings, never MaxInterval.
+// tests shorten the timings, never MaxInterval or the margin.
 type Policy struct {
 	Fraction       float64       // re-trade at this fraction of expires_in ...
 	Jitter         float64       // ... plus or minus this fraction of expires_in
@@ -15,13 +31,13 @@ type Policy struct {
 	BackoffBase    time.Duration // first back-off after a failure
 	BackoffCap     time.Duration // back-off before jitter stops growing here
 	BackoffJitter  float64       // back-off varies by plus or minus this fraction
-	Margin         time.Duration // startup needs this much of the token's life left (at most half its life)
 	Tick           time.Duration // the loop wakes at least this often
 	LiveBound      time.Duration // liveness fails when the loop has not ticked for longer; above RequestTimeout
 	RequestTimeout time.Duration // bound on one request, connect to last byte
 }
 
-// DefaultPolicy is the binary's policy.
+// DefaultPolicy is the binary's policy. The re-trade band (0.5 to 0.7 of
+// expires_in) and the 10 s floor are the contract's (H6).
 var DefaultPolicy = Policy{
 	Fraction:       0.6,
 	Jitter:         0.1,
@@ -29,7 +45,6 @@ var DefaultPolicy = Policy{
 	BackoffBase:    1 * time.Second,
 	BackoffCap:     240 * time.Second,
 	BackoffJitter:  0.25,
-	Margin:         30 * time.Second,
 	Tick:           5 * time.Second,
 	LiveBound:      60 * time.Second,
 	RequestTimeout: 30 * time.Second,
@@ -39,11 +54,11 @@ var DefaultPolicy = Policy{
 // line and the loop's wake-up, which the request bound does not cover.
 const scheduleSlack = time.Second
 
-// maxWait is the longest time from one attempt's start to the next's:
-// MaxInterval less the request bound and scheduleSlack. Each attempt's line
-// is written at most a request bound and the slack after its start, so
-// consecutive starts and consecutive attempt lines both stay within
-// MaxInterval, jitter included.
+// maxWait is the longest time from a failed attempt's start to the next
+// attempt's start: MaxInterval less the request bound and scheduleSlack. A
+// failed attempt's line is written at most a request bound and the slack
+// after its start, so during an outage consecutive starts and consecutive
+// attempt lines both stay within MaxInterval, jitter included.
 func (p Policy) maxWait() time.Duration {
 	d := MaxInterval - p.RequestTimeout - scheduleSlack
 	if d < 0 {
@@ -67,22 +82,30 @@ func capInterval(d, limit time.Duration, r float64) time.Duration {
 	return d
 }
 
-// nextAttempt is when the attempt that started at start and ended at end is
-// followed: wait d after end, but never later than maxWait after start.
+// nextAttempt is when the failed attempt that started at start and ended at
+// end is followed: wait d after end, but never later than maxWait after
+// start.
 func (p Policy) nextAttempt(start, end time.Time, d time.Duration, r float64) time.Time {
 	return end.Add(capInterval(d, p.maxWait()-end.Sub(start), r))
 }
 
-// afterSuccess is the wait before the next trade after a success: a fraction
-// of expires_in with jitter, no less than the floor, no more than maxWait.
-// r is uniform in [0, 1).
-func (p Policy) afterSuccess(expiresIn time.Duration, r float64) time.Duration {
-	f := p.Fraction + p.Jitter*(2*r-1)
-	d := time.Duration(float64(expiresIn) * f)
+// afterSuccess is H6's rule: the time from a successful trade to the next
+// attempt, for a token of life e and a jitter draw r uniform in [0, 1). A
+// fraction of e between Fraction-Jitter and Fraction+Jitter (0.5 to 0.7),
+// but no later than e less the margin and no later than MaxInterval, and no
+// sooner than the floor, the floor prevailing if they meet.
+func (p Policy) afterSuccess(e time.Duration, r float64) time.Duration {
+	d := time.Duration(float64(e) * (p.Fraction + p.Jitter*(2*r-1)))
+	if limit := e - Margin(e); d > limit {
+		d = limit
+	}
+	if d > MaxInterval {
+		d = MaxInterval
+	}
 	if d < p.Floor {
 		d = p.Floor
 	}
-	return capInterval(d, p.maxWait(), r)
+	return d
 }
 
 // afterFailure is the wait after the n-th consecutive failure (n from 0):
@@ -98,12 +121,4 @@ func (p Policy) afterFailure(n int, r float64) time.Duration {
 	}
 	d = time.Duration(float64(d) * (1 + p.BackoffJitter*(2*r-1)))
 	return capInterval(d, p.maxWait(), r)
-}
-
-// margin is the startup margin for a token of the given life.
-func (p Policy) margin(expiresIn time.Duration) time.Duration {
-	if half := expiresIn / 2; half < p.Margin {
-		return half
-	}
-	return p.Margin
 }

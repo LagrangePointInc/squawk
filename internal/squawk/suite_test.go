@@ -431,6 +431,7 @@ func TestErrorAnswers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.setHandler(answer(tc.status, tc.ctype, strings.ReplaceAll(tc.body, "CANARY", h.canary)))
+			h.recordEarlierSuccess()
 			h.start(testPolicy())
 			a := h.waitAttempts(1)[0]
 			h.stop()
@@ -441,8 +442,8 @@ func TestErrorAnswers(t *testing.T) {
 			if _, err := os.Stat(h.cfg.Token); err == nil {
 				t.Error("a token file exists after a failed trade")
 			}
-			if ok, _ := h.probe(ProbeReadiness); !ok {
-				t.Error("readiness fell because a trade failed (C2)")
+			if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+				t.Errorf("readiness = %v %q after a failed trade, want pass (C3, C10)", ok, code)
 			}
 		})
 	}
@@ -475,6 +476,7 @@ func TestTransportFailures(t *testing.T) {
 		t.Helper()
 		h.cfg.TokenEndpoint = endpoint
 		h.addSecret(endpoint)
+		h.recordEarlierSuccess()
 		h.start(testPolicy())
 		a := h.waitAttempts(1)[0]
 		h.stop()
@@ -482,8 +484,8 @@ func TestTransportFailures(t *testing.T) {
 		if _, ok := a["http_status"]; ok {
 			t.Error("http_status on a transport failure")
 		}
-		if ok, _ := h.probe(ProbeReadiness); !ok {
-			t.Error("readiness fell because the transport failed (C2)")
+		if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+			t.Errorf("readiness = %v %q after a transport failure, want pass (C3, C10)", ok, code)
 		}
 	}
 	path := func(h *harness) string { return "/realms/" + h.canary + "/protocol/openid-connect/token" }
@@ -815,8 +817,16 @@ func TestProbes(t *testing.T) {
 	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, pol, time.Now().Add(pol.LiveBound+time.Second)); ok {
 		t.Error("liveness passes with the loop stalled past the bound")
 	}
-	// Startup fails once less than the margin is left.
+	// With no success recorded, startup fails once less than the margin is
+	// left (TestStartupProbe holds the exact cases).
 	st, _ := loadState(h.cfg.StateDir)
+	st.LastSuccess = 0
+	if err := saveState(h.cfg.StateDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := Check(ProbeStartup, h.cfg.Paths, pol, fromMS(st.FreshUntil)); !ok {
+		t.Error("startup fails with exactly the margin left")
+	}
 	if ok, _ := Check(ProbeStartup, h.cfg.Paths, pol, fromMS(st.FreshUntil).Add(time.Millisecond)); ok {
 		t.Error("startup passes with less than the margin left")
 	}
@@ -1111,14 +1121,14 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	for i := 0; i < 200000; i++ {
 		r := rng.Float64()
 		life := time.Duration(rng.Int64N(int64(48 * time.Hour)))
-		if d := p.afterSuccess(life, r); d > p.maxWait() || d < 0 {
+		if d := p.afterSuccess(life, r); d > MaxInterval || d < p.Floor {
 			t.Fatalf("afterSuccess(%v, %v) = %v", life, r, d)
 		}
 		if d := p.afterFailure(rng.IntN(1000), r); d > p.maxWait() || d < 0 {
 			t.Fatalf("afterFailure = %v", d)
 		}
 		// Whatever the request took (up to its bound), the next attempt
-		// starts no later than maxWait after this one started.
+		// after a failure starts no later than maxWait after this one started.
 		end := start.Add(time.Duration(rng.Int64N(int64(p.RequestTimeout) + 1)))
 		d := time.Duration(rng.Int64N(int64(48 * time.Hour)))
 		if next := p.nextAttempt(start, end, d, r); next.Sub(start) > p.maxWait() || next.Before(end) {
@@ -1126,11 +1136,40 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 		}
 	}
 	for _, r := range []float64{0, 0.5, math.Nextafter(1, 0)} {
-		if d := p.afterSuccess(24*time.Hour, r); d > p.maxWait() || d < p.maxWait()*9/10 {
-			t.Errorf("afterSuccess(24h, %v) = %v, want within the last tenth below %v", r, d, p.maxWait())
+		if d := p.afterSuccess(24*time.Hour, r); d != MaxInterval {
+			t.Errorf("afterSuccess(24h, %v) = %v, want the ceiling %v", r, d, MaxInterval)
 		}
 		if d := p.afterFailure(1<<20, r); d > p.maxWait() {
 			t.Errorf("afterFailure(huge, %v) = %v", r, d)
+		}
+	}
+	// H6's rule at the boundaries: E - M below the floor (the floor
+	// prevails); E - M inside the band; the ceiling.
+	for _, c := range []struct {
+		e    time.Duration
+		r    float64
+		want time.Duration
+	}{
+		{1 * time.Second, 0.5, 10 * time.Second},
+		{30 * time.Second, 0.9, 10 * time.Second},
+		{40 * time.Second, 0, 10 * time.Second},
+		{60 * time.Second, 0.999, 30 * time.Second},
+		{100 * time.Second, 0, 50 * time.Second},
+		{100 * time.Second, 0.999, 69980 * time.Millisecond},
+		{150 * time.Second, 0.999, 104970 * time.Millisecond},
+		{375 * time.Second, 0, 187500 * time.Millisecond},
+		{500 * time.Second, 0.999, 300 * time.Second},
+	} {
+		if d := p.afterSuccess(c.e, c.r); d < c.want-time.Microsecond || d > c.want+time.Microsecond {
+			t.Errorf("afterSuccess(%v, %v) = %v, want %v", c.e, c.r, d, c.want)
+		}
+	}
+	for _, c := range []struct{ e, m time.Duration }{
+		{30 * time.Second, 30 * time.Second}, {150 * time.Second, 30 * time.Second},
+		{300 * time.Second, 60 * time.Second}, {600 * time.Second, 120 * time.Second},
+	} {
+		if m := Margin(c.e); m != c.m {
+			t.Errorf("Margin(%v) = %v, want %v", c.e, m, c.m)
 		}
 	}
 	h := newHarness(t)

@@ -8,18 +8,19 @@ import (
 	"time"
 )
 
-// stateFile is the loop's record in squawk's own volume: its evidence of
-// life for the liveness probe, what the startup and readiness probes read,
-// and last_success kept across restarts. It holds no token and no claim.
+// stateFile is the loop's record in squawk's own volume (mounted in squawk's
+// container only, living as long as the pod): its evidence of life for the
+// liveness probe, what the startup and readiness probes read, and the pod's
+// last success, kept across restarts of squawk's container. It holds no
+// token and no claim.
 const stateFile = "state.json"
 
 type state struct {
-	LastSuccess int64  `json:"last_success_ms"` // 0: never
-	TokenExpiry int64  `json:"token_expiry_ms"` // 0: no token on disk
-	FreshUntil  int64  `json:"fresh_until_ms"`  // startup passes before this
+	LastSuccess int64  `json:"last_success_ms"` // the pod's most recent successful trade; 0: never
+	TokenExpiry int64  `json:"token_expiry_ms"` // the token on disk's expiry, counted from its trade; 0: none
+	FreshUntil  int64  `json:"fresh_until_ms"`  // the token on disk is current with the margin until this
 	LastTick    int64  `json:"last_tick_ms"`    // the loop's last tick
 	LastFailure string `json:"last_failure"`    // failure class code of the last attempt, "" on success
-	WriteFailed bool   `json:"write_failed"`    // the last token write failed and none has succeeded since
 }
 
 func ms(t time.Time) int64 { return t.UnixMilli() }

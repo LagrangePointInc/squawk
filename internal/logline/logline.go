@@ -17,8 +17,8 @@ import (
 
 // Versions reported in every line and by the version command.
 const (
-	SquawkVersion   = "0.1.0"
-	ContractVersion = "1.0"
+	SquawkVersion   = "0.2.0"
+	ContractVersion = "1.1"
 )
 
 // ConfigItem names a platform-set value that is missing or malformed.
@@ -120,7 +120,7 @@ type Attempt struct {
 	RetryCount  int          // consecutive failed attempts before this one
 	ExpiresIn   int64        // seconds; written on success only
 	NextAttempt time.Time
-	LastSuccess time.Time // zero before the first success
+	LastSuccess time.Time // the pod's most recent success; zero before the first
 }
 
 // Logger writes one JSON record per line.
@@ -162,12 +162,18 @@ const TimeLayout = "2006-01-02T15:04:05.000Z07:00"
 
 func stamp(t time.Time) string { return t.UTC().Format(TimeLayout) }
 
-func (l *line) stampOrNone(key string, t time.Time) {
-	if t.IsZero() {
-		l.str(key, "none")
-		return
+// lastSuccess writes last_success: the Unix time in whole seconds (UTC) of
+// the pod's most recent successful trade, or 0 before the first. Always a
+// number, never a string.
+func (l *line) lastSuccess(t time.Time) {
+	var s int64
+	if !t.IsZero() {
+		s = t.Unix()
 	}
-	l.str(key, stamp(t))
+	if s < 0 {
+		s = 0
+	}
+	l.num("last_success", s)
 }
 
 func (lg *Logger) begin(event string) *line {
@@ -191,7 +197,7 @@ func (lg *Logger) end(l *line) {
 // Start writes the start line.
 func (lg *Logger) Start(lastSuccess time.Time) {
 	l := lg.begin("start")
-	l.stampOrNone("last_success", lastSuccess)
+	l.lastSuccess(lastSuccess)
 	lg.end(l)
 }
 
@@ -223,21 +229,21 @@ func (lg *Logger) Attempt(a Attempt) {
 		l.num("expires_in", a.ExpiresIn)
 	}
 	l.str("next_attempt", stamp(a.NextAttempt))
-	l.stampOrNone("last_success", a.LastSuccess)
+	l.lastSuccess(a.LastSuccess)
 	lg.end(l)
 }
 
 // TokenRemoved writes the token_removed line.
 func (lg *Logger) TokenRemoved(lastSuccess time.Time) {
 	l := lg.begin("token_removed")
-	l.stampOrNone("last_success", lastSuccess)
+	l.lastSuccess(lastSuccess)
 	lg.end(l)
 }
 
 // Stop writes the stop line.
 func (lg *Logger) Stop(lastSuccess time.Time) {
 	l := lg.begin("stop")
-	l.stampOrNone("last_success", lastSuccess)
+	l.lastSuccess(lastSuccess)
 	lg.end(l)
 }
 

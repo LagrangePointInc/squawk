@@ -201,13 +201,22 @@ func (h *harness) writeAssertionRaw(content string) {
 	}
 }
 
+// recordEarlierSuccess records in squawk's own volume a success a minute ago,
+// with no token on disk: a container restarted after startup had passed.
+func (h *harness) recordEarlierSuccess() {
+	h.t.Helper()
+	if err := saveState(h.cfg.StateDir, state{LastSuccess: ms(time.Now().Add(-time.Minute))}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 // testPolicy is fast back-off and ticks, a long re-trade floor (so a test
 // sees one success unless it lowers Floor), and the real MaxInterval.
 func testPolicy() Policy {
 	return Policy{
 		Fraction: 0.6, Jitter: 0.1, Floor: 10 * time.Second,
 		BackoffBase: 20 * time.Millisecond, BackoffCap: 80 * time.Millisecond, BackoffJitter: 0.25,
-		Margin: 30 * time.Second, Tick: 10 * time.Millisecond, LiveBound: 2 * time.Second,
+		Tick: 10 * time.Millisecond, LiveBound: 2 * time.Second,
 		RequestTimeout: 1 * time.Second,
 	}
 }
