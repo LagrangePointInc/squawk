@@ -616,8 +616,12 @@ func TestBackoffProgressionAndCap(t *testing.T) {
 func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	h := newHarness(t)
 	var calls atomic.Int32
+	var issued atomic.Int64
 	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
+			// The token's own expiry is counted from when the endpoint
+			// issues it, not from when squawk logs the attempt.
+			issued.Store(time.Now().UnixNano())
 			h.success(2)(w, r)
 			return
 		}
@@ -629,8 +633,7 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	h.start(p)
 	a := h.waitAttempts(1)
 	want(t, "outcome", a[0]["outcome"], "success")
-	got := ts(t, a[0], "time")
-	expiry := got.Add(2 * time.Second)
+	expiry := time.Unix(0, issued.Load()).Add(2 * time.Second)
 	for time.Until(expiry) > 300*time.Millisecond {
 		if _, err := os.Stat(h.cfg.Token); err != nil {
 			t.Fatal("the token was removed before its expiry")
@@ -727,8 +730,13 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 	if st, _ := loadState(h.cfg.StateDir); st.TokenExpiry == 0 {
 		t.Error("the expiry is no longer pending after a failed removal")
 	}
-	if ok, _ := h.probe(ProbeStartup); ok {
-		t.Error("startup passes with an expired token on disk")
+	// The expired token on disk is not current; startup passes on the pod's
+	// recorded success alone (H8).
+	if st, _ := loadState(h.cfg.StateDir); currentWithMargin(h.cfg.Paths, st, time.Now()) {
+		t.Error("an expired token on disk counts as current")
+	}
+	if ok, code := h.probe(ProbeStartup); !ok || code != "" {
+		t.Errorf("startup = %v %q with a recorded success, want pass", ok, code)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
