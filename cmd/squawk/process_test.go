@@ -87,10 +87,26 @@ func (r *records) expectNoLines() {
 	r.stated, r.noLines = true, true
 }
 
-// check runs the schema check on out with the records stated.
+// check runs the schema check on out with the records stated. A test that
+// states nothing fails: the check never passes on output nobody described.
 func (r *records) check(t testauth.Reporter, out []byte) {
 	t.Helper()
-	testauth.CheckLines(t, out)
+	r.mu.Lock()
+	stated, noLines, wants := r.stated, r.noLines, append([]testauth.Want(nil), r.wants...)
+	r.mu.Unlock()
+	switch {
+	case !stated:
+		t.Errorf("the test states no record its processes' output must hold")
+	case noLines:
+		if len(wants) != 0 {
+			t.Errorf("the test states both no line and %d records", len(wants))
+		}
+		if n := len(testauth.Lines(t, out)); n != 0 {
+			t.Errorf("a test stating no line wrote %d lines", n)
+		}
+	default:
+		testauth.CheckLines(t, out, wants...)
+	}
 }
 
 func newProc(t *testing.T) *proc {
@@ -347,6 +363,9 @@ func waitFor(d time.Duration, cond func() bool) bool {
 // SIGTERM with the stop line last and only the token file left.
 func TestProcessLifecycle(t *testing.T) {
 	p := newProc(t)
+	// Two runs: the first trades, the second fails its local check.
+	p.recs.expect(testauth.Exactly("start", 2), testauth.Exactly("stop", 2),
+		testauth.AtLeast("attempt/success", 1), testauth.AtLeast("attempt/failure", 1))
 	if code, out := p.probe("startup"); code != 1 || out != "" {
 		t.Errorf("startup before any run = %d %q, want 1 and no output", code, out)
 	}
@@ -580,6 +599,9 @@ func TestSocketSamplerRejectsInspectionErrors(t *testing.T) {
 // config_refused naming the item only, exit status 2.
 func TestProcessConfigRefused(t *testing.T) {
 	p := newProc(t)
+	// Five refused starts: each a start and a config_refused line, nothing else.
+	p.recs.expect(testauth.Exactly("start", 5), testauth.Exactly("config_refused", 5),
+		testauth.Exactly("attempt", 0), testauth.Exactly("stop", 0))
 	cases := []struct{ key, value, item string }{
 		{"SQUAWK_TOKEN_ENDPOINT", "", "token_endpoint"},
 		{"SQUAWK_TOKEN_ENDPOINT", "http://127.0.0.1:9/realms/" + p.canary, "token_endpoint"},
@@ -612,6 +634,8 @@ func TestProcessConfigRefused(t *testing.T) {
 
 func TestProcessVersionAndUnknownCommands(t *testing.T) {
 	p := newProc(t)
+	// No loop runs: the sidecar's log holds no line.
+	p.recs.expectNoLines()
 	out, err := p.command(nil, "version").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -636,6 +660,9 @@ func TestProcessVersionAndUnknownCommands(t *testing.T) {
 // output never reaches the sidecar's log.
 func TestProcessProbes(t *testing.T) {
 	p := newProc(t)
+	// Two runs: the first trades, the second fails its local check.
+	p.recs.expect(testauth.Exactly("start", 2), testauth.Exactly("stop", 2),
+		testauth.AtLeast("attempt/success", 1), testauth.AtLeast("attempt/failure", 1))
 	state := filepath.Join(p.env["SQUAWK_STATE_DIR"], "state.json")
 	now := time.Now().UnixMilli()
 	planted := fmt.Sprintf(`{"last_success_ms":0,"token_expiry_ms":0,"fresh_until_ms":0,"last_tick_ms":%d,"last_failure":"audience_mismatch"}`, now)

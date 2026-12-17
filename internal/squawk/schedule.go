@@ -3,7 +3,10 @@ package squawk
 import "time"
 
 // MaxInterval bounds the time between two attempts, jitter included: between
-// their starts and between their attempt lines.
+// their starts and between their attempt lines, whatever each request takes
+// up to the request bound. The schedule keeps it by starting the next attempt,
+// after a success or a failure, no later than maxWait after the previous
+// attempt's start.
 const MaxInterval = 5 * time.Minute
 
 // The margin (H6): M is the larger of marginMin and expires_in divided by
@@ -54,11 +57,12 @@ var DefaultPolicy = Policy{
 // line and the loop's wake-up, which the request bound does not cover.
 const scheduleSlack = time.Second
 
-// maxWait is the longest time from a failed attempt's start to the next
-// attempt's start: MaxInterval less the request bound and scheduleSlack. A
-// failed attempt's line is written at most a request bound and the slack
-// after its start, so during an outage consecutive starts and consecutive
-// attempt lines both stay within MaxInterval, jitter included.
+// maxWait is the longest time from an attempt's start, a success or a
+// failure, to the next attempt's start: MaxInterval less the request bound
+// and scheduleSlack. An attempt's line is written no sooner than its start
+// and at most a request bound and the slack after it, so consecutive starts
+// and consecutive attempt lines both stay within MaxInterval, jitter
+// included, whatever each request takes.
 func (p Policy) maxWait() time.Duration {
 	d := MaxInterval - p.RequestTimeout - scheduleSlack
 	if d < 0 {
@@ -92,15 +96,16 @@ func (p Policy) nextAttempt(start, end time.Time, d time.Duration, r float64) ti
 // afterSuccess is H6's rule: the time from a successful trade to the next
 // attempt, for a token of life e and a jitter draw r uniform in [0, 1). A
 // fraction of e between Fraction-Jitter and Fraction+Jitter (0.5 to 0.7),
-// but no later than e less the margin and no later than MaxInterval, and no
-// sooner than the floor, the floor prevailing if they meet.
+// but no later than e less the margin and no later than maxWait (MaxInterval
+// less the request bound and the slack, counted from the success's attempt
+// start), and no sooner than the floor, the floor prevailing if they meet.
 func (p Policy) afterSuccess(e time.Duration, r float64) time.Duration {
 	d := time.Duration(float64(e) * (p.Fraction + p.Jitter*(2*r-1)))
 	if limit := e - Margin(e); d > limit {
 		d = limit
 	}
-	if d > MaxInterval {
-		d = MaxInterval
+	if limit := p.maxWait(); d > limit {
+		d = limit
 	}
 	if d < p.Floor {
 		d = p.Floor

@@ -256,15 +256,22 @@ func Lines(t Reporter, output []byte) []map[string]any {
 
 // CheckLines fails unless every line has exactly its kind's fields, every
 // coded field is from its closed list, and every number and timestamp has
-// its form. With the records the scenario must produce stated (want), it
-// cannot pass vacuously: it fails on output with no line, and when a stated
-// record is missing or its count is wrong. Every caller in internal/ states
-// its records; a call that states none checks the lines' form only.
+// its form, and every record the scenario must produce (want) is met. It
+// cannot pass vacuously: it fails on output with no line, when a stated
+// record is missing or its count is wrong, and when no record is stated.
+// Every caller states its records; a test whose output must hold no line
+// checks that itself rather than calling this.
 func CheckLines(t Reporter, output []byte, want ...Want) {
 	t.Helper()
 	raw := rawLines(output)
 	lines := Lines(t, output)
-	if len(want) > 0 && len(lines) == 0 {
+	if len(want) == 0 {
+		// Every caller states the records its scenario produces; a call
+		// stating none fails, so no caller passes on output it did not
+		// state (a test expecting no line counts the lines itself).
+		t.Errorf("no record stated: the schema check does not pass without the records the output must hold")
+	}
+	if len(lines) == 0 {
 		t.Errorf("no log line to check: the schema check does not pass on empty output")
 	}
 	count := map[string]int{}
