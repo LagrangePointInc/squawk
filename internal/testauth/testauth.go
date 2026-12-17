@@ -153,6 +153,20 @@ func Assertion(t testing.TB, claims map[string]any) string {
 	return enc.EncodeToString(h) + "." + enc.EncodeToString(p) + "." + enc.EncodeToString(sig)
 }
 
+// Want is a record a scenario must produce: lines of one kind (an event,
+// or "attempt/success" and "attempt/failure" for an attempt's outcome), at
+// least Min of them and, when Max is not negative, at most Max.
+type Want struct {
+	Kind     string
+	Min, Max int
+}
+
+// AtLeast wants at least n lines of kind.
+func AtLeast(kind string, n int) Want { return Want{Kind: kind, Min: n, Max: -1} }
+
+// Exactly wants exactly n lines of kind.
+func Exactly(kind string, n int) Want { return Want{Kind: kind, Min: n, Max: n} }
+
 // Reporter is the part of testing.TB the checks use, so a positive control
 // can run a check against a recorder and see it fail.
 type Reporter interface {
@@ -243,7 +257,7 @@ func Lines(t Reporter, output []byte) []map[string]any {
 // CheckLines fails unless every line has exactly its kind's fields, every
 // coded field is from its closed list, and every number and timestamp has
 // its form.
-func CheckLines(t Reporter, output []byte) {
+func CheckLines(t Reporter, output []byte, want ...Want) {
 	t.Helper()
 	raw := rawLines(output)
 	for i, m := range Lines(t, output) {

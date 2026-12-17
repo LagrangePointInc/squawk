@@ -25,6 +25,15 @@ type Runner struct {
 	client   *http.Client
 	st       state
 	failures int
+	saveFn   func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
+}
+
+// save writes r.st to squawk's own volume.
+func (r *Runner) save() error {
+	if r.saveFn != nil {
+		return r.saveFn(r.Cfg.StateDir, r.st)
+	}
+	return saveState(r.Cfg.StateDir, r.st)
 }
 
 // LastSuccessFromState reads the pod's last success from squawk's own
@@ -72,7 +81,7 @@ func (r *Runner) Run(ctx context.Context) {
 	// The first tick is recorded before the first attempt, so liveness does
 	// not read a previous run's stale tick while that attempt is in flight.
 	r.st.LastTick = ms(r.now())
-	_ = saveState(r.Cfg.StateDir, r.st)
+	_ = r.save()
 
 	next := r.now()
 	for {
@@ -92,7 +101,7 @@ func (r *Runner) Run(ctx context.Context) {
 			next = n
 		}
 		r.st.LastTick = ms(r.now())
-		_ = saveState(r.Cfg.StateDir, r.st)
+		_ = r.save()
 
 		wait := next.Sub(r.now())
 		if wait > r.Policy.Tick {
@@ -111,7 +120,7 @@ func (r *Runner) Run(ctx context.Context) {
 			break
 		}
 	}
-	_ = saveState(r.Cfg.StateDir, r.st)
+	_ = r.save()
 	r.Log.Stop(fromMS(r.st.LastSuccess))
 }
 
@@ -166,7 +175,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	}
 	r.st.LastFailure = fc.Code()
 	r.st.LastTick = ms(end)
-	_ = saveState(r.Cfg.StateDir, r.st)
+	_ = r.save()
 	a.NextAttempt = next
 	a.LastSuccess = fromMS(r.st.LastSuccess)
 	r.Log.Attempt(a)

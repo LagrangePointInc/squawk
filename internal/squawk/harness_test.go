@@ -49,6 +49,8 @@ type harness struct {
 	secrets []string
 	reqs    []recorded
 	handler http.HandlerFunc
+	runs    int             // loops started (each writes one start line and, stopped, one stop line)
+	wants   []testauth.Want // the records the scenario states it must produce
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -100,9 +102,35 @@ func newHarness(t *testing.T) *harness {
 		h.stop()
 		out := h.log.Bytes()
 		testauth.CheckNoSecrets(t, "squawk's log", out, h.allSecrets())
-		testauth.CheckLines(t, out)
+		h.checkRecords(out)
 	})
 	return h
+}
+
+// expect states records the scenario must produce, beside the start and
+// stop line of each loop it ran, which the harness states itself.
+func (h *harness) expect(w ...testauth.Want) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.wants = append(h.wants, w...)
+}
+
+// checkRecords runs the schema check with the records the scenario states.
+// A scenario that ran no loop and states no record must have written no
+// line at all.
+func (h *harness) checkRecords(out []byte) {
+	h.t.Helper()
+	h.mu.Lock()
+	runs, wants := h.runs, append([]testauth.Want(nil), h.wants...)
+	h.mu.Unlock()
+	if runs == 0 && len(wants) == 0 {
+		if n := len(testauth.Lines(h.t, out)); n != 0 {
+			h.t.Errorf("a scenario that ran no loop wrote %d lines", n)
+		}
+		return
+	}
+	wants = append(wants, testauth.Exactly("start", runs), testauth.Exactly("stop", runs))
+	testauth.CheckLines(h.t, out, wants...)
 }
 
 func (h *harness) addSecret(s string) {
@@ -233,6 +261,9 @@ func (h *harness) run(r *Runner) {
 	h.stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel, h.done = cancel, make(chan struct{})
+	h.mu.Lock()
+	h.runs++
+	h.mu.Unlock()
 	r.Log.Start(LastSuccessFromState(h.cfg.StateDir))
 	done := h.done
 	go func() { r.Run(ctx); close(done) }()
@@ -306,6 +337,7 @@ func waitFor(d time.Duration, cond func() bool) bool {
 // waitAttempts waits for at least n attempt lines and returns them.
 func (h *harness) waitAttempts(n int) []map[string]any {
 	h.t.Helper()
+	h.expect(testauth.AtLeast("attempt", n))
 	if !waitFor(10*time.Second, func() bool { return len(h.attempts()) >= n }) {
 		h.t.Fatalf("saw %d attempt lines, want at least %d", len(h.attempts()), n)
 	}
