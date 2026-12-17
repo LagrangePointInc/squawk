@@ -337,7 +337,7 @@ func TestProcessLifecycle(t *testing.T) {
 		}
 	}
 	// A wrong audience on disk: the line names the check; readiness, once
-	// startup has passed, does not fall (C3, C10).
+	// startup has passed, does not fall (H8, H14).
 	p.writeAssertion(p.claims("https://issuer.example.com/realms/other"))
 	p.setHandler(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
 	// The loop re-trades only after the floor; restart it to attempt now.
@@ -601,7 +601,7 @@ func TestProcessVersionAndUnknownCommands(t *testing.T) {
 // Items 10 and 17 through the binary, without the socket sampler: before any
 // success the probes fail with at most a fixed code; after a success, a
 // restarted container whose trades fail on a local check passes all three
-// probes with no output (C3, C10), the line naming the check; the probes'
+// probes with no output (H8, H14), the line naming the check; the probes'
 // output never reaches the sidecar's log.
 func TestProcessProbes(t *testing.T) {
 	p := newProc(t)

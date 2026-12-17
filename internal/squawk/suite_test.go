@@ -148,8 +148,9 @@ func TestTrailingNewlineTrimmed(t *testing.T) {
 	}
 }
 
-// Item 4 (with C1): a failed local check is never sent, readiness is false
-// and the line names the check; an old iat with a current exp is sent.
+// Item 4 (with H1): a failed local check is never sent and the line names
+// the check; with no success yet (startup never passed) readiness fails with
+// the check's code; an old iat with a current exp is sent.
 func TestLocalChecks(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -204,7 +205,7 @@ func TestLocalChecks(t *testing.T) {
 			}
 		})
 	}
-	t.Run("old iat with current exp is sent (C1)", func(t *testing.T) {
+	t.Run("old iat with current exp is sent (H1)", func(t *testing.T) {
 		h := newHarness(t)
 		c := h.goodClaims()
 		c["iat"] = time.Now().Add(-72 * time.Hour).Unix()
@@ -443,7 +444,7 @@ func TestErrorAnswers(t *testing.T) {
 				t.Error("a token file exists after a failed trade")
 			}
 			if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
-				t.Errorf("readiness = %v %q after a failed trade, want pass (C3, C10)", ok, code)
+				t.Errorf("readiness = %v %q after a failed trade, want pass (H8, H14)", ok, code)
 			}
 		})
 	}
@@ -485,7 +486,7 @@ func TestTransportFailures(t *testing.T) {
 			t.Error("http_status on a transport failure")
 		}
 		if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
-			t.Errorf("readiness = %v %q after a transport failure, want pass (C3, C10)", ok, code)
+			t.Errorf("readiness = %v %q after a transport failure, want pass (H8, H14)", ok, code)
 		}
 	}
 	path := func(h *harness) string { return "/realms/" + h.canary + "/protocol/openid-connect/token" }
@@ -671,11 +672,11 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 		t.Errorf("%d failed attempts during the outage, want several", failures)
 	}
 	if ok, _ := h.probe(ProbeReadiness); !ok {
-		t.Error("readiness fell when the token was removed during an outage (C2)")
+		t.Error("readiness fell when the token was removed during an outage (H8)")
 	}
 	// The token is gone but the pod's success is recorded: a squawk
 	// restarted now is not held at startup (H8), and readiness has not
-	// fallen (C3, C10); the loss shows in the lines above.
+	// fallen (H8, H14); the loss shows in the lines above.
 	if ok, code := h.probe(ProbeStartup); !ok || code != "" {
 		t.Errorf("startup = %v %q with a recorded success and no token, want pass", ok, code)
 	}
@@ -767,11 +768,11 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 		t.Error("no attempts during the outage after the expiry")
 	}
 	if ok, _ := h.probe(ProbeReadiness); !ok {
-		t.Error("readiness fell when the token was removed during an outage (C2)")
+		t.Error("readiness fell when the token was removed during an outage (H8)")
 	}
 }
 
-// Item 10 (with C2): the probes.
+// Item 10 (H8): the probes.
 func TestProbes(t *testing.T) {
 	h := newHarness(t)
 	for _, p := range []Probe{ProbeStartup, ProbeReadiness, ProbeLiveness} {
@@ -786,7 +787,7 @@ func TestProbes(t *testing.T) {
 			t.Errorf("probe %d = %v %q after a success, want pass", p, ok, code)
 		}
 	}
-	// The endpoint fails: readiness and liveness hold (C2).
+	// The endpoint fails: readiness and liveness hold (H8).
 	h.setHandler(answer(500, "text/html", h.canary))
 	h.writeAssertion(h.goodClaims())
 	h.stop()
@@ -795,12 +796,12 @@ func TestProbes(t *testing.T) {
 	h.start(p)
 	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "http_error" })
 	if ok, _ := h.probe(ProbeReadiness); !ok {
-		t.Error("readiness fell on a failed trade (C2)")
+		t.Error("readiness fell on a failed trade (H8)")
 	}
 	if ok, _ := h.probe(ProbeLiveness); !ok {
 		t.Error("liveness fell on a failed trade")
 	}
-	// A local check fails: readiness does not fall (C3, C10); the line
+	// A local check fails: readiness does not fall (H8, H14); the line
 	// names the check.
 	c := h.goodClaims()
 	c["aud"] = "https://issuer.example.com/realms/other"
@@ -1029,7 +1030,7 @@ func TestTokenVolumeHoldsOnlyTheToken(t *testing.T) {
 	}
 }
 
-// Item 14 and C3: the start line carries both versions and last_success,
+// Items 14 and 16 (H9, H15): the start line carries both versions and last_success,
 // which survives a restart.
 func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
 	h := newHarness(t)
@@ -1069,7 +1070,7 @@ func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
 	}
 }
 
-// C3: every line kind appears with exactly its fields (CheckLines runs at
+// Item 15 (H9): every line kind appears with exactly its fields (CheckLines runs at
 // every harness's end; this test makes each kind appear).
 func TestEveryLineKind(t *testing.T) {
 	h := newHarness(t)
@@ -1118,7 +1119,7 @@ func TestEveryLineKind(t *testing.T) {
 	}
 }
 
-// C4: no interval between attempts exceeds five minutes, jitter included.
+// Item 8 (H6, H7): no interval between attempts exceeds five minutes, jitter included.
 func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	p := DefaultPolicy
 	if mw := p.maxWait(); mw+p.RequestTimeout+scheduleSlack != MaxInterval || mw <= 0 {
@@ -1189,7 +1190,7 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	}
 }
 
-// C4 through the loop: consecutive attempts, each against an endpoint that
+// Item 8 (H6, H7) through the loop: consecutive attempts, each against an endpoint that
 // takes the whole request bound to answer, start and log no more than five
 // minutes apart, at the jitter's extremes, both after long-lived successes
 // and at the back-off cap. The loop runs on a fake clock with the binary's

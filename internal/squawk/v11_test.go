@@ -140,7 +140,7 @@ func TestStartupProbe(t *testing.T) {
 	}
 }
 
-// Item 10, readiness (H8, C3, C10): once startup has passed, readiness stays
+// Item 10, readiness (H8, H14): once startup has passed, readiness stays
 // passing, with no output, through every kind of trade failure: the authorization server's
 // error answers, transport failures, every local check, the token removed
 // at its expiry and a token that cannot be written. Each failure is shown
