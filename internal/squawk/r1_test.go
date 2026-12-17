@@ -208,8 +208,8 @@ func TestHostileLifetime(t *testing.T) {
 				if exp := fromMS(seen.TokenExpiry); !exp.After(starts[0]) || seen.TokenExpiry != ms(starts[0].Add(9223372036*time.Second)) {
 					t.Errorf("recorded expiry %v, want the trade plus 9223372036 s", exp)
 				}
-				if gap != MaxInterval {
-					t.Errorf("next trade %v after the success, want %v (H6's ceiling)", gap, MaxInterval)
+				if c := DefaultPolicy.maxWait(); gap != c {
+					t.Errorf("next trade %v after the success, want %v (H6's ceiling: 5 minutes less the request bound and slack)", gap, c)
 				}
 			} else {
 				want(t, "outcome", a[0]["outcome"], "failure")

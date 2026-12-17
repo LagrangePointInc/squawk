@@ -1137,7 +1137,7 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	for i := 0; i < 200000; i++ {
 		r := rng.Float64()
 		life := time.Duration(rng.Int64N(int64(48 * time.Hour)))
-		if d := p.afterSuccess(life, r); d > MaxInterval || d < p.Floor {
+		if d := p.afterSuccess(life, r); d > p.maxWait() || d < p.Floor {
 			t.Fatalf("afterSuccess(%v, %v) = %v", life, r, d)
 		}
 		if d := p.afterFailure(rng.IntN(1000), r); d > p.maxWait() || d < 0 {
@@ -1152,8 +1152,8 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 		}
 	}
 	for _, r := range []float64{0, 0.5, math.Nextafter(1, 0)} {
-		if d := p.afterSuccess(24*time.Hour, r); d != MaxInterval {
-			t.Errorf("afterSuccess(24h, %v) = %v, want the ceiling %v", r, d, MaxInterval)
+		if d := p.afterSuccess(24*time.Hour, r); d != p.maxWait() {
+			t.Errorf("afterSuccess(24h, %v) = %v, want the ceiling %v", r, d, p.maxWait())
 		}
 		if d := p.afterFailure(1<<20, r); d > p.maxWait() {
 			t.Errorf("afterFailure(huge, %v) = %v", r, d)
@@ -1174,7 +1174,7 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 		{100 * time.Second, 0.999, 69980 * time.Millisecond},
 		{150 * time.Second, 0.999, 104970 * time.Millisecond},
 		{375 * time.Second, 0, 187500 * time.Millisecond},
-		{500 * time.Second, 0.999, 300 * time.Second},
+		{500 * time.Second, 0.999, 269 * time.Second},
 	} {
 		if d := p.afterSuccess(c.e, c.r); d < c.want-time.Microsecond || d > c.want+time.Microsecond {
 			t.Errorf("afterSuccess(%v, %v) = %v, want %v", c.e, c.r, d, c.want)

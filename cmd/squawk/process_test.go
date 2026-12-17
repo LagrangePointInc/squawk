@@ -60,6 +60,37 @@ type proc struct {
 	handler atomic.Value // http.HandlerFunc
 	dir     string
 	stdout  *testauth.SyncBuffer
+	recs    records // what the test's processes must have written
+}
+
+// records is what a process test states its output must hold: the records
+// each kind of line must meet, or no line at all.
+type records struct {
+	mu      sync.Mutex
+	stated  bool
+	noLines bool
+	wants   []testauth.Want
+}
+
+// expect states records the test's output must hold.
+func (r *records) expect(w ...testauth.Want) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stated = true
+	r.wants = append(r.wants, w...)
+}
+
+// expectNoLines states that the test's output holds no line at all.
+func (r *records) expectNoLines() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stated, r.noLines = true, true
+}
+
+// check runs the schema check on out with the records stated.
+func (r *records) check(t testauth.Reporter, out []byte) {
+	t.Helper()
+	testauth.CheckLines(t, out)
 }
 
 func newProc(t *testing.T) *proc {
@@ -102,7 +133,7 @@ func newProc(t *testing.T) *proc {
 	t.Cleanup(func() {
 		out := p.stdout.Bytes()
 		testauth.CheckNoSecrets(t, "squawk's output", out, p.all())
-		testauth.CheckLines(t, out)
+		p.recs.check(t, out)
 	})
 	return p
 }

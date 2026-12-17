@@ -45,8 +45,9 @@ func clockRun(t *testing.T, h *harness, handler http.HandlerFunc, r float64, att
 // Item 5, H6's rule: the next trade after a success, for each lifetime the
 // contract states, at the jitter's extremes and middle, through the loop on
 // a fake clock with the binary's own policy. 30 s: exactly 10 s (the floor
-// governs); 300 s: 150 s to 210 s (the band governs); 600 s: exactly 300 s
-// (the 5-minute ceiling governs).
+// governs); 300 s: 150 s to 210 s (the band governs); 600 s: exactly 269 s
+// (the ceiling governs: 5 minutes less the 30 s request bound and the 1 s
+// slack, counted from the success's attempt start).
 func TestRetradeRule(t *testing.T) {
 	high := math.Nextafter(1, 0)
 	cases := []struct {
@@ -60,9 +61,9 @@ func TestRetradeRule(t *testing.T) {
 		{300, 0, 150 * time.Second, 150 * time.Second},
 		{300, 0.5, 180 * time.Second, 180 * time.Second},
 		{300, high, 210*time.Second - time.Millisecond, 210 * time.Second},
-		{600, 0, 300 * time.Second, 300 * time.Second},
-		{600, 0.5, 300 * time.Second, 300 * time.Second},
-		{600, high, 300 * time.Second, 300 * time.Second},
+		{600, 0, 269 * time.Second, 269 * time.Second},
+		{600, 0.5, 269 * time.Second, 269 * time.Second},
+		{600, high, 269 * time.Second, 269 * time.Second},
 	}
 	for _, tc := range cases {
 		h := newHarness(t)
@@ -362,6 +363,16 @@ func TestDefaultPolicyIsTheContracts(t *testing.T) {
 	}
 	if MaxInterval != 5*time.Minute {
 		t.Errorf("ceiling %v, want 5 minutes", MaxInterval)
+	}
+	// The ceiling after a success: 5 minutes less the request bound (30 s)
+	// and the slack (1 s), 269 s, as test 5's 600 s case states.
+	if p.RequestTimeout != 30*time.Second || scheduleSlack != time.Second {
+		t.Errorf("request bound %v and slack %v, want 30 s and 1 s", p.RequestTimeout, scheduleSlack)
+	}
+	for _, r := range []float64{0, 0.5, math.Nextafter(1, 0)} {
+		if d := p.afterSuccess(24*time.Hour, r); d != 269*time.Second {
+			t.Errorf("the ceiling after a success, jitter %v: %v, want 269 s", r, d)
+		}
 	}
 	if hi := time.Duration(float64(p.BackoffCap) * (1 + p.BackoffJitter)); hi > MaxInterval {
 		t.Errorf("back-off reaches %v with jitter, over the ceiling", hi)
