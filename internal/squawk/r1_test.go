@@ -308,8 +308,8 @@ func TestExpiryCountedFromTheRequest(t *testing.T) {
 
 // R1 fixes, the schema check's own controls (5.1 test 15): it cannot pass
 // vacuously. Empty output fails; output that lacks a kind the scenario
-// states it must produce fails; a check that states no records fails; the
-// same output with its records stated passes.
+// states it must produce fails, and so does a wrong count; the same output
+// with its records stated passes.
 func TestSchemaCheckIsNotVacuous(t *testing.T) {
 	h := newHarness(t)
 	h.start(testPolicy())
@@ -345,11 +345,6 @@ func TestSchemaCheckIsNotVacuous(t *testing.T) {
 		if len(rec.Failures) == 0 {
 			t.Errorf("output with every %s line removed passed the schema check", kind)
 		}
-	}
-	rec = &testauth.Recorder{}
-	testauth.CheckLines(rec, clean)
-	if len(rec.Failures) == 0 {
-		t.Error("a check that states no records passed")
 	}
 	rec = &testauth.Recorder{}
 	testauth.CheckLines(rec, clean, append(full, testauth.Exactly("attempt", 99))...)

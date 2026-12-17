@@ -55,8 +55,9 @@ of 30 s and `E`/5 (contract H6). A trade's time is the start of its attempt.
 | Startup margin | `M` of the token's life left, counted from its trade |
 | Liveness bound | the loop ticked within the last 60 s |
 
-During an outage the last access token stays until its expiry (`E` counted from the answer), then
-squawk removes it and writes a `token_removed` line. A token file left by an earlier run whose
+During an outage the last access token stays until its expiry (`E` counted from the attempt's
+start, before the request was sent, so never later than the endpoint counts it), then squawk removes
+it, at the loop's next tick, and writes a `token_removed` line. A token file left by an earlier run whose
 expiry squawk did not record is removed at start.
 
 ## Commands and probes

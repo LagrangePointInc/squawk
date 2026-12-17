@@ -256,11 +256,37 @@ func Lines(t Reporter, output []byte) []map[string]any {
 
 // CheckLines fails unless every line has exactly its kind's fields, every
 // coded field is from its closed list, and every number and timestamp has
-// its form.
+// its form. With the records the scenario must produce stated (want), it
+// cannot pass vacuously: it fails on output with no line, and when a stated
+// record is missing or its count is wrong. Every caller in internal/ states
+// its records; a call that states none checks the lines' form only.
 func CheckLines(t Reporter, output []byte, want ...Want) {
 	t.Helper()
 	raw := rawLines(output)
-	for i, m := range Lines(t, output) {
+	lines := Lines(t, output)
+	if len(want) > 0 && len(lines) == 0 {
+		t.Errorf("no log line to check: the schema check does not pass on empty output")
+	}
+	count := map[string]int{}
+	for _, m := range lines {
+		ev, _ := m["event"].(string)
+		count[ev]++
+		if ev == "attempt" {
+			if o, ok := m["outcome"].(string); ok {
+				count[ev+"/"+o]++
+			}
+		}
+	}
+	for _, w := range want {
+		if n := count[w.Kind]; n < w.Min || (w.Max >= 0 && n > w.Max) {
+			if w.Max < 0 {
+				t.Errorf("%d %s lines, want at least %d", n, w.Kind, w.Min)
+			} else {
+				t.Errorf("%d %s lines, want %d to %d", n, w.Kind, w.Min, w.Max)
+			}
+		}
+	}
+	for i, m := range lines {
 		ev, _ := m["event"].(string)
 		want := append([]string{}, baseFields...)
 		switch {

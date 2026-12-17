@@ -145,6 +145,17 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		fc = res.failure
 	}
 	end := r.now()
+	var life time.Duration
+	if fc == logline.NoFailure {
+		// The token's life is counted from the attempt's start, before the
+		// request was sent: no later than the endpoint can have started it,
+		// however long its answer took. A token whose life so counted is
+		// over when the answer arrives is not written.
+		life = time.Duration(res.expiresIn) * time.Second
+		if !end.Before(start.Add(life)) {
+			fc = logline.ClassBadResponse
+		}
+	}
 	if fc == logline.NoFailure {
 		if err := writeFileAtomic(r.Cfg.Token, []byte(res.token)); err != nil {
 			fc = logline.ClassWriteFailed
@@ -152,16 +163,26 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	}
 	a := logline.Attempt{Failure: fc, HTTPStatus: res.status, OAuth: res.oauth, RetryCount: r.failures}
 	if fc == logline.NoFailure {
-		// The trade's time is the attempt's start. The margin is counted
-		// from there (no later than the endpoint counts the token's life),
-		// and the next attempt is due by H6's rule from there, so two
-		// attempts' starts are never more than MaxInterval apart. The token
-		// is removed at its life counted from the answer (no earlier than
-		// its own expiry).
-		life := time.Duration(res.expiresIn) * time.Second
-		r.st.LastSuccess = ms(start)
-		r.st.TokenExpiry = ms(end.Add(life))
-		r.st.FreshUntil = ms(start.Add(life - Margin(life)))
+		// The trade's time is the attempt's start. The margin and the
+		// token's expiry are counted from there, and the next attempt is
+		// due by H6's rule from there. The success is recorded in squawk's
+		// own volume before it is logged: a state write that fails makes
+		// the attempt a write_failed failure, the volume and the line keep
+		// the previous success, and only the new token's expiry is kept in
+		// memory, so the file just written is still removed at its expiry.
+		prev := r.st
+		r.st.LastSuccess, r.st.TokenExpiry, r.st.FreshUntil = ms(start), ms(start.Add(life)), ms(start.Add(life-Margin(life)))
+		r.st.LastFailure = ""
+		r.st.LastTick = ms(end)
+		if r.save() != nil {
+			kept := r.st.TokenExpiry
+			r.st = prev
+			r.st.TokenExpiry, r.st.FreshUntil = kept, prev.FreshUntil
+			fc = logline.ClassWriteFailed
+			a.Failure = fc
+		}
+	}
+	if fc == logline.NoFailure {
 		r.failures = 0
 		a.ExpiresIn = res.expiresIn
 		next = start.Add(r.Policy.afterSuccess(life, r.rand()))

@@ -57,8 +57,10 @@ Every row is a requirement, not a preference.
 **`failure_class`, closed list**: `no_token_file`, `token_unreadable`, `token_expired`,
 `audience_mismatch`, `subject_mismatch` (the local checks, H1 and H3); `dns`, `connect`, `timeout`,
 `tls` (transport); `http_error` (the endpoint answered other than success; see `http_status` and
-`oauth_error`); `bad_response` (an unparsable answer, or one with no token); `write_failed` (the token
-file could not be written). Any new class is a contract change.
+`oauth_error`); `bad_response` (an unparsable answer, one with no token, or one whose `expires_in`
+is larger than a duration holds or whose lifetime, counted from the attempt's start, is over when the
+answer arrives); `write_failed` (the token file, or the success's record in squawk's own volume,
+could not be written). Any new class is a contract change.
 
 ### What squawk never writes
 

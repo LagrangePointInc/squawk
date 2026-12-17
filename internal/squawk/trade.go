@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +18,11 @@ import (
 )
 
 const maxBodyLen = 64 << 10
+
+// maxExpiresIn is the largest expires_in squawk accepts: the largest whole
+// number of seconds a time.Duration holds. A larger value cannot be turned
+// into a lifetime without wrapping, so its answer is a bad response.
+const maxExpiresIn = int64(math.MaxInt64 / int64(time.Second))
 
 // The request's three parameters (the only ones sent).
 const (
@@ -101,7 +107,7 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 		return res
 	}
 	exp, err := ok.ExpiresIn.Int64()
-	if err != nil || exp <= 0 || !printable(*ok.AccessToken) {
+	if err != nil || exp <= 0 || exp > maxExpiresIn || !printable(*ok.AccessToken) {
 		res.failure = logline.ClassBadResponse
 		return res
 	}

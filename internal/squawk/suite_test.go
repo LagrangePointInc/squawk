@@ -621,7 +621,8 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
 			// The token's own expiry is counted from when the endpoint
-			// issues it, not from when squawk logs the attempt.
+			// issues it; squawk counts it from the attempt's start, which is
+			// no later (after sent, below).
 			issued.Store(time.Now().UnixNano())
 			h.success(2)(w, r)
 			return
@@ -631,11 +632,13 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	p := testPolicy()
 	p.Floor = 100 * time.Millisecond
 	p.BackoffBase, p.BackoffCap = 50*time.Millisecond, 100*time.Millisecond
+	sent := time.Now() // no later than the attempt's start
 	h.start(p)
 	a := h.waitAttempts(1)
 	want(t, "outcome", a[0]["outcome"], "success")
 	expiry := time.Unix(0, issued.Load()).Add(2 * time.Second)
-	for time.Until(expiry) > 300*time.Millisecond {
+	earliest := sent.Add(2 * time.Second)
+	for time.Until(earliest) > 300*time.Millisecond {
 		if _, err := os.Stat(h.cfg.Token); err != nil {
 			t.Fatal("the token was removed before its expiry")
 		}
@@ -656,8 +659,12 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	}
 	for _, m := range h.lines() {
 		if m["event"] == "token_removed" {
-			if at := ts(t, m, "time"); at.Before(expiry.Add(-2 * time.Millisecond)) {
-				t.Errorf("removed at %v, before the expiry %v", at, expiry)
+			at := ts(t, m, "time")
+			if at.Before(earliest.Add(-2 * time.Millisecond)) {
+				t.Errorf("removed at %v, before its life counted from the request's send %v", at, earliest)
+			}
+			if late := at.Sub(expiry); late > p.Tick+500*time.Millisecond {
+				t.Errorf("removed %v after the token's own expiry", late)
 			}
 			want(t, "last_success", m["last_success"], a[0]["last_success"])
 		}
@@ -1312,6 +1319,7 @@ func TestConfigRefused(t *testing.T) {
 		}
 		h.logger.ConfigRefused(item)
 	}
+	h.expect(testauth.Exactly("config_refused", len(cases)))
 	if _, _, ok := LoadConfig(func(k string) string { return h.env[k] }); !ok {
 		t.Error("the harness's own configuration is refused")
 	}
@@ -1358,6 +1366,8 @@ func TestCanaryCheckPositiveControl(t *testing.T) {
 			t.Error("a canary routed around the log guard was not detected")
 		}
 	}
+	// The records the clean log holds, stated for every check below.
+	recs := []testauth.Want{testauth.Exactly("start", 1), testauth.AtLeast("attempt", 1), testauth.AtLeast("stop", 1)}
 	rec = &testauth.Recorder{}
 	for name, bad := range map[string]string{
 		"an extra field":               `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":0,"detail":"x"}`,
@@ -1371,13 +1381,13 @@ func TestCanaryCheckPositiveControl(t *testing.T) {
 		"a success without expires_in": `{"time":"2026-01-01T00:00:00.000Z","event":"attempt","squawk_version":"0","contract_version":"1.1","outcome":"success","http_status":200,"retry_count":0,"next_attempt":"2026-01-01T00:00:00.000Z","last_success":0}`,
 	} {
 		rec = &testauth.Recorder{}
-		testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(bad+"\n")...))
+		testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(bad+"\n")...), recs...)
 		if len(rec.Failures) == 0 {
 			t.Errorf("a line with %s was not detected", name)
 		}
 	}
 	rec = &testauth.Recorder{}
-	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":1767225600}`+"\n")...))
+	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":1767225600}`+"\n")...), recs...)
 	if len(rec.Failures) != 0 {
 		t.Error("a well-formed stop line was rejected")
 	}
