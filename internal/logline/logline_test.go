@@ -37,7 +37,7 @@ func TestAttemptFieldGating(t *testing.T) {
 	}
 	b.Reset()
 	l.Attempt(Attempt{ExpiresIn: 300, HTTPStatus: 200, NextAttempt: time.Unix(1, 0)})
-	want := `{"time":"1970-01-01T00:00:00.000Z","event":"attempt","squawk_version":"` + SquawkVersion + `","contract_version":"1.0","outcome":"success","http_status":200,"retry_count":0,"expires_in":300,"next_attempt":"1970-01-01T00:00:01.000Z","last_success":"none"}` + "\n"
+	want := `{"time":"1970-01-01T00:00:00.000Z","event":"attempt","squawk_version":"` + SquawkVersion + `","contract_version":"1.1","outcome":"success","http_status":200,"retry_count":0,"expires_in":300,"next_attempt":"1970-01-01T00:00:01.000Z","last_success":0}` + "\n"
 	if b.String() != want {
 		t.Errorf("got  %s\nwant %s", b.String(), want)
 	}

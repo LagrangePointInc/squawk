@@ -245,7 +245,8 @@ func Lines(t Reporter, output []byte) []map[string]any {
 // its form.
 func CheckLines(t Reporter, output []byte) {
 	t.Helper()
-	for _, m := range Lines(t, output) {
+	raw := rawLines(output)
+	for i, m := range Lines(t, output) {
 		ev, _ := m["event"].(string)
 		want := append([]string{}, baseFields...)
 		switch {
@@ -273,14 +274,24 @@ func CheckLines(t Reporter, output []byte) {
 		}
 		for k, v := range m {
 			switch k {
-			case "squawk_version", "contract_version":
+			case "squawk_version":
 				if s, _ := v.(string); s == "" {
 					t.Errorf("%s is empty", k)
 				}
-			case "time", "next_attempt", "last_success":
+			case "contract_version":
+				if s, _ := v.(string); s != "1.1" {
+					t.Errorf("contract_version is not 1.1")
+				}
+			case "time", "next_attempt":
 				s, _ := v.(string)
-				if _, err := time.Parse("2006-01-02T15:04:05.000Z07:00", s); err != nil && !(k == "last_success" && s == "none") {
+				if _, err := time.Parse("2006-01-02T15:04:05.000Z07:00", s); err != nil {
 					t.Errorf("%s is not a timestamp", k)
+				}
+			case "last_success":
+				// A whole number of seconds, 0 before the pod's first success:
+				// never a string, never a fraction or an exponent.
+				if !isWholeNumber(raw[i], k) {
+					t.Errorf("last_success is not a whole number of seconds")
 				}
 			case "http_status", "retry_count", "expires_in":
 				if _, ok := v.(float64); !ok {
@@ -294,6 +305,41 @@ func CheckLines(t Reporter, output []byte) {
 			}
 		}
 	}
+}
+
+// rawLines returns each non-empty line's fields as raw JSON, by line, in the
+// order Lines returns them (a line that is not a JSON object gives nil).
+func rawLines(output []byte) []map[string]json.RawMessage {
+	var out []map[string]json.RawMessage
+	for _, ln := range bytes.Split(bytes.TrimRight(output, "\n"), []byte("\n")) {
+		if len(ln) == 0 {
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(ln, &m) != nil {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// isWholeNumber reports whether field k of the raw line is a JSON number
+// written as digits only (no sign, fraction or exponent).
+func isWholeNumber(raw map[string]json.RawMessage, k string) bool {
+	v, ok := raw[k]
+	if !ok || len(v) == 0 || len(v) > 19 {
+		return false
+	}
+	if len(v) > 1 && v[0] == '0' {
+		return false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // SyncBuffer is a bytes.Buffer safe for one writer and concurrent readers.

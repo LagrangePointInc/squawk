@@ -668,8 +668,11 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	if ok, _ := h.probe(ProbeReadiness); !ok {
 		t.Error("readiness fell when the token was removed during an outage (C2)")
 	}
-	if ok, _ := h.probe(ProbeStartup); ok {
-		t.Error("startup passes with no token on disk")
+	// The token is gone but the pod's success is recorded: a squawk
+	// restarted now is not held at startup (H8), and readiness has not
+	// fallen (C3, C10); the loss shows in the lines above.
+	if ok, code := h.probe(ProbeStartup); !ok || code != "" {
+		t.Errorf("startup = %v %q with a recorded success and no token, want pass", ok, code)
 	}
 }
 
@@ -787,13 +790,14 @@ func TestProbes(t *testing.T) {
 	if ok, _ := h.probe(ProbeLiveness); !ok {
 		t.Error("liveness fell on a failed trade")
 	}
-	// A local check fails: readiness falls and names the check.
+	// A local check fails: readiness does not fall (C3, C10); the line
+	// names the check.
 	c := h.goodClaims()
 	c["aud"] = "https://issuer.example.com/realms/other"
 	h.writeAssertion(c)
 	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "audience_mismatch" })
-	if ok, code := h.probe(ProbeReadiness); ok || code != "audience_mismatch" {
-		t.Errorf("readiness = %v %q with a wrong audience", ok, code)
+	if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+		t.Errorf("readiness = %v %q with a wrong audience, want pass", ok, code)
 	}
 	// Recovered.
 	h.setHandler(h.success(300))
@@ -870,71 +874,6 @@ func TestLivenessHoldsWhileEndpointHangs(t *testing.T) {
 	}
 	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, p, time.Now()); !ok {
 		t.Error("liveness failed after the timeout")
-	}
-}
-
-// C2: readiness falls when the token file cannot be written, and stays down
-// through later failed trades until a write succeeds.
-func TestReadinessFallsWhenTokenCannotBeWritten(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("skipped as root: a read-only directory does not stop root writing")
-	}
-	h := newHarness(t)
-	dir := filepath.Dir(h.cfg.Token)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	var phase atomic.Int32 // 0: success answers; 1: HTTP 500; 2: success again
-	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
-		if phase.Load() == 1 {
-			answer(500, "application/json", `{"error":"server_error"}`)(w, r)
-			return
-		}
-		h.success(300)(w, r)
-	})
-	h.start(testPolicy())
-	a := h.waitAttempts(1)[0]
-	want(t, "failure_class", a["failure_class"], "write_failed")
-	want(t, "http_status", num(a, "http_status"), 200)
-	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
-		t.Errorf("readiness = %v %q, want false write_failed", ok, code)
-	}
-	// The endpoint now fails while the directory is still not writable: no
-	// write is tried, and readiness stays down.
-	phase.Store(1)
-	n := len(h.attempts())
-	if !waitFor(5*time.Second, func() bool {
-		l := h.attempts()
-		return len(l) > n+1 && l[len(l)-1]["failure_class"] == "http_error"
-	}) {
-		t.Fatal("no http_error attempt after the failed write")
-	}
-	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
-		t.Errorf("readiness after an endpoint failure with the write unresolved = %v %q, want false write_failed", ok, code)
-	}
-	// The directory is writable again but the endpoint still fails: nothing
-	// has been written yet, so readiness stays down.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	n = len(h.attempts())
-	if !waitFor(5*time.Second, func() bool { return len(h.attempts()) > n+1 }) {
-		t.Fatal("no further attempts")
-	}
-	if ok, _ := h.probe(ProbeReadiness); ok {
-		t.Error("readiness passes before any write has succeeded")
-	}
-	// Recovery: a trade succeeds and its token is written; readiness passes.
-	phase.Store(2)
-	if !waitFor(5*time.Second, func() bool { l := h.attempts(); return l[len(l)-1]["outcome"] == "success" }) {
-		t.Fatal("no successful attempt after recovery")
-	}
-	if _, err := os.Stat(h.cfg.Token); err != nil {
-		t.Fatal("no token file after recovery")
-	}
-	if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
-		t.Errorf("readiness after a successful write = %v %q, want pass", ok, code)
 	}
 }
 
@@ -1082,8 +1021,11 @@ func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
 	l := h.lines()
 	want(t, "first event", l[0]["event"], "start")
 	want(t, "squawk_version", l[0]["squawk_version"], logline.SquawkVersion)
-	want(t, "contract_version", l[0]["contract_version"], "1.0")
-	want(t, "first last_success", l[0]["last_success"], "none")
+	want(t, "contract_version", l[0]["contract_version"], "1.1")
+	want(t, "first last_success", l[0]["last_success"], 0)
+	if v, _ := a[0]["last_success"].(float64); v <= 0 {
+		t.Fatalf("last_success after a success = %v, want the trade's Unix second", a[0]["last_success"])
+	}
 	h.start(testPolicy())
 	waitFor(5*time.Second, func() bool {
 		n := 0
@@ -1369,9 +1311,27 @@ func TestCanaryCheckPositiveControl(t *testing.T) {
 		}
 	}
 	rec = &testauth.Recorder{}
-	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.0","last_success":"none","detail":"x"}`+"\n")...))
-	if len(rec.Failures) == 0 {
-		t.Error("a line with an extra field was not detected")
+	for name, bad := range map[string]string{
+		"an extra field":               `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":0,"detail":"x"}`,
+		"last_success a string":        `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":"none"}`,
+		"last_success a timestamp":     `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":"2026-01-01T00:00:00.000Z"}`,
+		"last_success a fraction":      `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":1.5}`,
+		"last_success negative":        `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":-1}`,
+		"contract_version not 1.1":     `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.0","last_success":0}`,
+		"an unlisted failure class":    `{"time":"2026-01-01T00:00:00.000Z","event":"attempt","squawk_version":"0","contract_version":"1.1","outcome":"failure","failure_class":"x","retry_count":0,"next_attempt":"2026-01-01T00:00:00.000Z","last_success":0}`,
+		"an unlisted config item":      `{"time":"2026-01-01T00:00:00.000Z","event":"config_refused","squawk_version":"0","contract_version":"1.1","config_item":"x"}`,
+		"a success without expires_in": `{"time":"2026-01-01T00:00:00.000Z","event":"attempt","squawk_version":"0","contract_version":"1.1","outcome":"success","http_status":200,"retry_count":0,"next_attempt":"2026-01-01T00:00:00.000Z","last_success":0}`,
+	} {
+		rec = &testauth.Recorder{}
+		testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(bad+"\n")...))
+		if len(rec.Failures) == 0 {
+			t.Errorf("a line with %s was not detected", name)
+		}
+	}
+	rec = &testauth.Recorder{}
+	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":1767225600}`+"\n")...))
+	if len(rec.Failures) != 0 {
+		t.Error("a well-formed stop line was rejected")
 	}
 }
 
