@@ -120,17 +120,23 @@ func (h *harness) expect(w ...testauth.Want) {
 // line at all.
 func (h *harness) checkRecords(out []byte) {
 	h.t.Helper()
+	h.checkRecordsTo(h.t, out)
+}
+
+// checkRecordsTo is checkRecords reporting to t.
+func (h *harness) checkRecordsTo(t testauth.Reporter, out []byte) {
+	t.Helper()
 	h.mu.Lock()
 	runs, wants := h.runs, append([]testauth.Want(nil), h.wants...)
 	h.mu.Unlock()
 	if runs == 0 && len(wants) == 0 {
-		if n := len(testauth.Lines(h.t, out)); n != 0 {
-			h.t.Errorf("a scenario that ran no loop wrote %d lines", n)
+		if n := len(testauth.Lines(t, out)); n != 0 {
+			t.Errorf("a scenario that ran no loop wrote %d lines", n)
 		}
 		return
 	}
 	wants = append(wants, testauth.Exactly("start", runs), testauth.Exactly("stop", runs))
-	testauth.CheckLines(h.t, out, wants...)
+	testauth.CheckLines(t, out, wants...)
 }
 
 func (h *harness) addSecret(s string) {

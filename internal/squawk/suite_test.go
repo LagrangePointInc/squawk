@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/pem"
+	"fmt"
 	"math"
 	mrand "math/rand/v2"
 	"net"
@@ -594,24 +595,62 @@ func TestBackoffProgressionAndCap(t *testing.T) {
 			}
 		}
 	}
-	h := newHarness(t)
-	h.setHandler(answer(500, "application/json", `{"error":"server_error"}`))
-	h.start(p)
-	a := h.waitAttempts(8)
-	h.stop()
-	for i, m := range a[:8] {
-		want(t, "retry_count", num(m, "retry_count"), i)
-		base := p.BackoffBase << i
-		if base > p.BackoffCap {
-			base = p.BackoffCap
-		}
-		gap := ts(t, m, "next_attempt").Sub(ts(t, m, "time"))
-		lo, hi := time.Duration(float64(base)*0.75)-15*time.Millisecond, time.Duration(float64(base)*1.25)+2*time.Millisecond
-		if gap < lo || gap > hi {
-			t.Errorf("attempt %d: next in %v, want %v to %v", i, gap, lo, hi)
-		}
+	// The wait is counted from the attempt's end as the runner read it (its
+	// Now seam: the last time read before the attempt's line), not from the
+	// line's time, which follows the attempt's fsync'd writes; with a slow
+	// state write those writes would spend the tolerance (F5).
+	for _, slow := range []time.Duration{0, 30 * time.Millisecond} {
+		t.Run(fmt.Sprintf("state write %v", slow), func(t *testing.T) {
+			h := newHarness(t)
+			h.setHandler(answer(500, "application/json", `{"error":"server_error"}`))
+			var mu sync.Mutex
+			var last time.Time
+			var ends []time.Time
+			w := writerFunc(func(b []byte) (int, error) {
+				mu.Lock()
+				if bytes.Contains(b, []byte(`"event":"attempt"`)) {
+					ends = append(ends, last)
+				}
+				mu.Unlock()
+				return h.log.Write(b)
+			})
+			h.run(&Runner{Cfg: h.cfg, Policy: p, Log: logline.New(w, time.Now),
+				Now: func() time.Time {
+					t := time.Now()
+					mu.Lock()
+					last = t
+					mu.Unlock()
+					return t
+				},
+				saveFn: func(dir string, s state) error {
+					time.Sleep(slow)
+					return saveState(dir, s)
+				}})
+			a := h.waitAttempts(8)
+			h.stop()
+			mu.Lock()
+			e := append([]time.Time(nil), ends...)
+			mu.Unlock()
+			for i, m := range a[:8] {
+				want(t, "retry_count", num(m, "retry_count"), i)
+				base := p.BackoffBase << i
+				if base > p.BackoffCap {
+					base = p.BackoffCap
+				}
+				gap := ts(t, m, "next_attempt").Sub(e[i])
+				lo, hi := time.Duration(float64(base)*0.75)-15*time.Millisecond, time.Duration(float64(base)*1.25)+2*time.Millisecond
+				if gap < lo || gap > hi {
+					t.Errorf("attempt %d: next in %v, want %v to %v", i, gap, lo, hi)
+				}
+			}
+		})
 	}
 }
+
+// writerFunc is an io.Writer from a function.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
 // Item 9: during an outage the token stays until its expiry, then is removed.
 func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
@@ -1187,7 +1226,7 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 		{100 * time.Second, 0.999, 69980 * time.Millisecond},
 		{150 * time.Second, 0.999, 104970 * time.Millisecond},
 		{375 * time.Second, 0, 187500 * time.Millisecond},
-		{500 * time.Second, 0.999, 269 * time.Second},
+		{500 * time.Second, 0.999, 260 * time.Second},
 	} {
 		if d := p.afterSuccess(c.e, c.r); d < c.want-time.Microsecond || d > c.want+time.Microsecond {
 			t.Errorf("afterSuccess(%v, %v) = %v, want %v", c.e, c.r, d, c.want)

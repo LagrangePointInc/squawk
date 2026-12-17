@@ -27,6 +27,26 @@ type Runner struct {
 	vol      state // what squawk's own volume holds: the last state written, or read at start
 	failures int
 	saveFn   func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
+	// The token write; defaults to writeFileAtomic (a seam for tests).
+	writeTokenFn func(path string, data []byte) error
+	// The projected token's read; defaults to readAssertion (a seam for tests).
+	readFn func(cfg *Config, now time.Time) (string, logline.FailureClass)
+}
+
+// writeToken writes the access token to its file.
+func (r *Runner) writeToken(data []byte) error {
+	if r.writeTokenFn != nil {
+		return r.writeTokenFn(r.Cfg.Token, data)
+	}
+	return writeFileAtomic(r.Cfg.Token, data)
+}
+
+// read reads the projected token and runs its local checks.
+func (r *Runner) read(now time.Time) (string, logline.FailureClass) {
+	if r.readFn != nil {
+		return r.readFn(&r.Cfg, now)
+	}
+	return readAssertion(&r.Cfg, now)
 }
 
 // save writes r.st to squawk's own volume.
@@ -159,7 +179,7 @@ func (r *Runner) removeToken() bool {
 func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, done bool) {
 	var res tradeResult
 	start := r.now()
-	assertion, fc := readAssertion(&r.Cfg, now)
+	assertion, fc := r.read(now)
 	if fc == logline.NoFailure {
 		res = trade(ctx, r.client, r.Cfg.TokenEndpoint, assertion)
 		if ctx.Err() != nil {
@@ -199,7 +219,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		}
 	}
 	if fc == logline.NoFailure {
-		if err := writeFileAtomic(r.Cfg.Token, []byte(res.token)); err != nil {
+		if err := r.writeToken([]byte(res.token)); err != nil {
 			fc = logline.ClassWriteFailed
 		}
 	}
