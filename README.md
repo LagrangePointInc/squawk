@@ -58,7 +58,11 @@ of 30 s and `E`/5 (contract H6). A trade's time is the start of its attempt.
 During an outage the last access token stays until its expiry (`E` counted from the attempt's
 start, before the request was sent, so never later than the endpoint counts it), then squawk removes
 it, at the loop's next tick, and writes a `token_removed` line. A token file left by an earlier run whose
-expiry squawk did not record is removed at start.
+expiry squawk did not record is removed at start. What squawk's own volume records for the token on disk is
+never later than that token's own expiry: before a token is written whose expiry is earlier than the
+recorded one, the record is lowered first, so a container restarted after failed state writes removes the
+file no later than its own expiry (and earlier, on the safe side, when the recorded expiry was an earlier
+token's).
 
 ## Commands and probes
 

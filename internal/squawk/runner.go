@@ -23,17 +23,39 @@ type Runner struct {
 	After  func(time.Duration) <-chan time.Time // the loop's wait; defaults to a timer
 
 	client   *http.Client
-	st       state
+	st       state // what squawk knows: the token on disk's expiry is its own
+	vol      state // what squawk's own volume holds: the last state written, or read at start
 	failures int
 	saveFn   func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
 }
 
 // save writes r.st to squawk's own volume.
-func (r *Runner) save() error {
+func (r *Runner) save() error { return r.write(r.st) }
+
+// write writes s to squawk's own volume and, when the write succeeds,
+// records that the volume holds s. A failed write leaves the volume as it
+// was (the write is atomic).
+func (r *Runner) write(s state) error {
+	var err error
 	if r.saveFn != nil {
-		return r.saveFn(r.Cfg.StateDir, r.st)
+		err = r.saveFn(r.Cfg.StateDir, s)
+	} else {
+		err = saveState(r.Cfg.StateDir, s)
 	}
-	return saveState(r.Cfg.StateDir, r.st)
+	if err == nil {
+		r.vol = s
+	}
+	return err
+}
+
+// lower returns the earlier of a recorded time and t, where 0 records
+// nothing (a token squawk does not know of, removed at start; or not
+// current): 0 stays 0.
+func lower(recorded, t int64) int64 {
+	if recorded != 0 && t < recorded {
+		return t
+	}
+	return recorded
 }
 
 // LastSuccessFromState reads the pod's last success from squawk's own
@@ -71,6 +93,7 @@ func (r *Runner) rand() float64 {
 func (r *Runner) Run(ctx context.Context) {
 	r.client = newHTTPClient(r.Cfg.RootCAs, r.Policy.RequestTimeout)
 	r.st, _ = loadState(r.Cfg.StateDir)
+	r.vol = r.st
 	removeStaleTemps(filepath.Dir(r.Cfg.Token))
 	if r.st.TokenExpiry == 0 {
 		// A token file whose expiry squawk does not know is not left for the
@@ -156,6 +179,25 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 			fc = logline.ClassBadResponse
 		}
 	}
+	expiry, fresh := ms(start.Add(life)), ms(start.Add(life-Margin(life)))
+	if fc == logline.NoFailure && (r.vol.TokenExpiry > expiry || r.vol.FreshUntil > fresh) {
+		// Before a token is written whose expiry, or whose end of being
+		// current with the margin, is earlier than what squawk's own volume
+		// records, the volume's record is lowered to it (and to the token
+		// on disk now's, which squawk knows): the volume then never says
+		// more about the file than either token's own, whatever write
+		// fails after, so a restarted container removes the file no later
+		// than its own expiry. If this write fails, the token is not
+		// written: the attempt is a write_failed failure and the file on
+		// disk, and what the volume records for it, stay as they were.
+		low := r.st
+		low.TokenExpiry, low.FreshUntil = lower(r.st.TokenExpiry, expiry), lower(r.st.FreshUntil, fresh)
+		if r.write(low) != nil {
+			fc = logline.ClassWriteFailed
+		} else {
+			r.st = low
+		}
+	}
 	if fc == logline.NoFailure {
 		if err := writeFileAtomic(r.Cfg.Token, []byte(res.token)); err != nil {
 			fc = logline.ClassWriteFailed
@@ -168,16 +210,21 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		// due by H6's rule from there. The success is recorded in squawk's
 		// own volume before it is logged: a state write that fails makes
 		// the attempt a write_failed failure, the volume and the line keep
-		// the previous success, and only the new token's expiry is kept in
-		// memory, so the file just written is still removed at its expiry.
+		// the previous success, and the new token's expiry is kept in
+		// memory, so this process removes the file just written at its
+		// expiry. The volume then still holds the expiry it held before,
+		// which the write above has made no later than the new token's: a
+		// restarted container removes the file at that expiry, so no later
+		// than its own, and earlier when the previous token's expiry was
+		// earlier (the safe side). The margin's end kept is the earlier of
+		// the two, so it too is never later than the new token's own.
 		prev := r.st
-		r.st.LastSuccess, r.st.TokenExpiry, r.st.FreshUntil = ms(start), ms(start.Add(life)), ms(start.Add(life-Margin(life)))
+		r.st.LastSuccess, r.st.TokenExpiry, r.st.FreshUntil = ms(start), expiry, fresh
 		r.st.LastFailure = ""
 		r.st.LastTick = ms(end)
 		if r.save() != nil {
-			kept := r.st.TokenExpiry
 			r.st = prev
-			r.st.TokenExpiry, r.st.FreshUntil = kept, prev.FreshUntil
+			r.st.TokenExpiry, r.st.FreshUntil = expiry, lower(prev.FreshUntil, fresh)
 			fc = logline.ClassWriteFailed
 			a.Failure = fc
 		}
@@ -196,7 +243,11 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	}
 	r.st.LastFailure = fc.Code()
 	r.st.LastTick = ms(end)
-	_ = r.save()
+	if r.st != r.vol {
+		// After a success whose state write succeeded, the volume already
+		// holds this: no second write before the line.
+		_ = r.save()
+	}
 	a.NextAttempt = next
 	a.LastSuccess = fromMS(r.st.LastSuccess)
 	r.Log.Attempt(a)

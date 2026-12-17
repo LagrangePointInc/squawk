@@ -101,8 +101,10 @@ func (r *records) check(t testauth.Reporter, out []byte) {
 		if len(wants) != 0 {
 			t.Errorf("the test states both no line and %d records", len(wants))
 		}
-		if n := len(testauth.Lines(t, out)); n != 0 {
-			t.Errorf("a test stating no line wrote %d lines", n)
+		// No line means no output at all: the raw output, not the parsed
+		// lines, which skip blank ones.
+		if len(out) != 0 {
+			t.Errorf("a test stating no line wrote %d bytes of output", len(out))
 		}
 	default:
 		testauth.CheckLines(t, out, wants...)
