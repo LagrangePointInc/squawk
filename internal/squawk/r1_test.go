@@ -150,9 +150,10 @@ func TestFailedStateWriteIsNoSuccess(t *testing.T) {
 // what a duration holds, through the real decode and the loop. 9223372036 s
 // is the largest whole-second count a time.Duration holds: it is accepted,
 // its expiry is in the future and the next trade follows H6's rule (the
-// 5-minute ceiling). 9223372037 s (the first that wraps) and the largest
-// int64 are refused as bad_response: no token written, no expiry recorded,
-// the next attempt by back-off.
+// 5-minute ceiling). 9223372037 s (the first that wraps), 18446744074 s
+// (which wraps to a short positive duration) and the largest int64 are
+// refused as bad_response: no token written, no expiry recorded, the next
+// attempt by back-off.
 func TestHostileLifetime(t *testing.T) {
 	for _, tc := range []struct {
 		v      string
@@ -160,6 +161,7 @@ func TestHostileLifetime(t *testing.T) {
 	}{
 		{"9223372036", true},
 		{"9223372037", false},
+		{"18446744074", false}, // wraps to a positive duration (about 0.29 s)
 		{"9223372036854775807", false},
 	} {
 		t.Run(tc.v, func(t *testing.T) {
@@ -331,6 +333,13 @@ func TestSchemaCheckIsNotVacuous(t *testing.T) {
 		testauth.CheckLines(rec, out, full...)
 		if len(rec.Failures) == 0 {
 			t.Errorf("%s passed the schema check", name)
+		}
+		// Even when every stated record allows none of a kind, no line at
+		// all is not a pass.
+		rec = &testauth.Recorder{}
+		testauth.CheckLines(rec, out, testauth.Exactly("token_removed", 0))
+		if len(rec.Failures) == 0 {
+			t.Errorf("%s passed the schema check with records that allow it", name)
 		}
 	}
 	for _, kind := range []string{"start", "attempt", "stop"} {
