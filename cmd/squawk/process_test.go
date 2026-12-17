@@ -360,6 +360,23 @@ func waitFor(d time.Duration, cond func() bool) bool {
 	return cond()
 }
 
+// successLogged reports whether out holds a complete attempt line whose
+// outcome is success (a line still being written does not count).
+func successLogged(out []byte) bool {
+	if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
+		out = out[:i]
+	} else {
+		return false
+	}
+	for _, b := range bytes.Split(out, []byte("\n")) {
+		var l map[string]any
+		if json.Unmarshal(b, &l) == nil && l["event"] == "attempt" && l["outcome"] == "success" {
+			return true
+		}
+	}
+	return false
+}
+
 // Items 10, 11, 12 and 14 through the binary: the start line's versions, the
 // probe commands, no listening socket at any sample, and a clean exit on
 // SIGTERM with the stop line last and only the token file left.
@@ -382,6 +399,13 @@ func TestProcessLifecycle(t *testing.T) {
 	token := p.env["SQUAWK_TOKEN_PATH"]
 	if !waitFor(10*time.Second, func() bool { _, err := os.Stat(token); return err == nil }) {
 		t.Fatal("no token file")
+	}
+	// The runner writes the token file before it records the success in
+	// its own volume, which the probes read, and writes the success line
+	// only after that record (the runner's attempt): the probes are asked
+	// once the line is out, not as soon as the file is.
+	if !waitFor(10*time.Second, func() bool { return successLogged(p.stdout.Bytes()) }) {
+		t.Fatal("no success line")
 	}
 	for _, k := range []string{"startup", "readiness", "liveness"} {
 		if code, out := p.probe(k); code != 0 || out != "" {
