@@ -153,6 +153,20 @@ func Assertion(t testing.TB, claims map[string]any) string {
 	return enc.EncodeToString(h) + "." + enc.EncodeToString(p) + "." + enc.EncodeToString(sig)
 }
 
+// Want is a record a scenario must produce: lines of one kind (an event,
+// or "attempt/success" and "attempt/failure" for an attempt's outcome), at
+// least Min of them and, when Max is not negative, at most Max.
+type Want struct {
+	Kind     string
+	Min, Max int
+}
+
+// AtLeast wants at least n lines of kind.
+func AtLeast(kind string, n int) Want { return Want{Kind: kind, Min: n, Max: -1} }
+
+// Exactly wants exactly n lines of kind.
+func Exactly(kind string, n int) Want { return Want{Kind: kind, Min: n, Max: n} }
+
 // Reporter is the part of testing.TB the checks use, so a positive control
 // can run a check against a recorder and see it fail.
 type Reporter interface {
@@ -242,10 +256,44 @@ func Lines(t Reporter, output []byte) []map[string]any {
 
 // CheckLines fails unless every line has exactly its kind's fields, every
 // coded field is from its closed list, and every number and timestamp has
-// its form.
-func CheckLines(t Reporter, output []byte) {
+// its form, and every record the scenario must produce (want) is met. It
+// cannot pass vacuously: it fails on output with no line, when a stated
+// record is missing or its count is wrong, and when no record is stated.
+// Every caller states its records; a test whose output must hold no line
+// checks that itself rather than calling this.
+func CheckLines(t Reporter, output []byte, want ...Want) {
 	t.Helper()
-	for _, m := range Lines(t, output) {
+	raw := rawLines(output)
+	lines := Lines(t, output)
+	if len(want) == 0 {
+		// Every caller states the records its scenario produces; a call
+		// stating none fails, so no caller passes on output it did not
+		// state (a test expecting no line counts the lines itself).
+		t.Errorf("no record stated: the schema check does not pass without the records the output must hold")
+	}
+	if len(lines) == 0 {
+		t.Errorf("no log line to check: the schema check does not pass on empty output")
+	}
+	count := map[string]int{}
+	for _, m := range lines {
+		ev, _ := m["event"].(string)
+		count[ev]++
+		if ev == "attempt" {
+			if o, ok := m["outcome"].(string); ok {
+				count[ev+"/"+o]++
+			}
+		}
+	}
+	for _, w := range want {
+		if n := count[w.Kind]; n < w.Min || (w.Max >= 0 && n > w.Max) {
+			if w.Max < 0 {
+				t.Errorf("%d %s lines, want at least %d", n, w.Kind, w.Min)
+			} else {
+				t.Errorf("%d %s lines, want %d to %d", n, w.Kind, w.Min, w.Max)
+			}
+		}
+	}
+	for i, m := range lines {
 		ev, _ := m["event"].(string)
 		want := append([]string{}, baseFields...)
 		switch {
@@ -273,14 +321,24 @@ func CheckLines(t Reporter, output []byte) {
 		}
 		for k, v := range m {
 			switch k {
-			case "squawk_version", "contract_version":
+			case "squawk_version":
 				if s, _ := v.(string); s == "" {
 					t.Errorf("%s is empty", k)
 				}
-			case "time", "next_attempt", "last_success":
+			case "contract_version":
+				if s, _ := v.(string); s != "1.1" {
+					t.Errorf("contract_version is not 1.1")
+				}
+			case "time", "next_attempt":
 				s, _ := v.(string)
-				if _, err := time.Parse("2006-01-02T15:04:05.000Z07:00", s); err != nil && !(k == "last_success" && s == "none") {
+				if _, err := time.Parse("2006-01-02T15:04:05.000Z07:00", s); err != nil {
 					t.Errorf("%s is not a timestamp", k)
+				}
+			case "last_success":
+				// A whole number of seconds, 0 before the pod's first success:
+				// never a string, never a fraction or an exponent.
+				if !isWholeNumber(raw[i], k) {
+					t.Errorf("last_success is not a whole number of seconds")
 				}
 			case "http_status", "retry_count", "expires_in":
 				if _, ok := v.(float64); !ok {
@@ -294,6 +352,41 @@ func CheckLines(t Reporter, output []byte) {
 			}
 		}
 	}
+}
+
+// rawLines returns each non-empty line's fields as raw JSON, by line, in the
+// order Lines returns them (a line that is not a JSON object gives nil).
+func rawLines(output []byte) []map[string]json.RawMessage {
+	var out []map[string]json.RawMessage
+	for _, ln := range bytes.Split(bytes.TrimRight(output, "\n"), []byte("\n")) {
+		if len(ln) == 0 {
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(ln, &m) != nil {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// isWholeNumber reports whether field k of the raw line is a JSON number
+// written as digits only (no sign, fraction or exponent).
+func isWholeNumber(raw map[string]json.RawMessage, k string) bool {
+	v, ok := raw[k]
+	if !ok || len(v) == 0 || len(v) > 19 {
+		return false
+	}
+	if len(v) > 1 && v[0] == '0' {
+		return false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // SyncBuffer is a bytes.Buffer safe for one writer and concurrent readers.

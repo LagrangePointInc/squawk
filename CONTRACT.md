@@ -1,11 +1,12 @@
 # squawk: specification and contract
 
-**Contract version 1.0**, with four changes accepted for 1.1 and implemented (see
-"Accepted for 1.1 and implemented" below). squawk reports `contract_version` `1.0`.
+**Contract version 1.1.** squawk reports `contract_version` `1.1` in every log line and by its
+`version` command.
 
 This document states requirements only: what squawk does, and what the contract between squawk,
 the secrets agent beside it and the platform that configures the pod binds. How squawk meets them
-is the code's business, and the README records the choices made.
+is the code's business, and the README records the choices made. Values a platform sets for its own
+deployment (names, addresses, lifetimes it chooses, versions it pins) are not in this document.
 
 ## 1. squawk, in one paragraph
 
@@ -18,8 +19,8 @@ in the reference deployment) logs in with that access token and renders the work
 the pod's memory. squawk is the piece no product supplies: a small sidecar beside every workload that
 reads the pod's dedicated projected token from its path for every request, makes that one request,
 writes the access token to the pod's in-memory token volume for the agent, and trades again before it
-expires. It never sees a secret value, holds no standing credential, opens no listening socket, and
-reports a failure from outside the pod without a listener.
+expires. It never sees a secret value or the store's token, holds no standing credential, **opens no
+listening socket**, and logs only fixed fields of closed form.
 
 ## 2. Requirements
 
@@ -27,23 +28,55 @@ Every row is a requirement, not a preference.
 
 | # | Requirement |
 |---|---|
-| H1 | **The assertion is read from its file path for every request**, never held open, never cached, never used past its own expiry. squawk decodes the token's unverified claims only for its own checks; the token endpoint verifies. A token past `exp` is not sent (see C1). The trailing newline is trimmed. The kubelet replaces the token by swapping a symlink, so the path is opened afresh each time; the volume is never mounted by sub-path. |
-| H2 | **The documented request, exactly**: `grant_type=client_credentials`, `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`, `client_assertion=<the token>`, form-encoded POST to the token endpoint. **No `client_id`, no client secret, no `Authorization` header.** |
-| H3 | **Before trading, squawk checks the token on disk is its own**: `aud` exactly the expected audience, `sub` exactly the expected subject, both platform-set (3.3). On failure: not sent, not ready, the log names only the check. |
-| H4 | **TLS to the token endpoint always verified** against the mounted bundle, the issuing chain of the endpoint's certificate alone, never a system-wide bundle. **No option to skip verification**, behind no flag, variable or build tag. HTTPS only; a plain-HTTP endpoint is refused at start. |
+| H1 | **The assertion is read from its file path for every request, never held open, never cached, never used past its own expiry.** squawk decodes the token's unverified claims only to read `exp`, `aud` and `sub` for its own checks; the token endpoint verifies. **A token past `exp` is not sent**; squawk makes no check of its own on `iat`, the token's age being bounded by the realm's maximum assertion age at the endpoint. The trailing newline is trimmed. The kubelet replaces the token by swapping a symlink, so the path is opened afresh each time; the volume is never mounted by sub-path. |
+| H2 | **The documented request, exactly**: `grant_type=client_credentials`, `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`, `client_assertion=<the token>`, form-encoded POST to the realm's token endpoint. **No `client_id`, no client secret, no `Authorization` header.** |
+| H3 | **Before trading, squawk checks the token on disk is its own**: `aud` exactly the expected audience, `sub` exactly the expected subject, both platform-set (3.3). On failure: not sent; the attempt's line names only the class (`audience_mismatch`, `subject_mismatch`), never the values compared. |
+| H4 | **TLS to the token endpoint always verified** against the mounted bundle, the issuing chain of the endpoint's certificate alone, never a system-wide bundle. **No option to skip verification**, behind no flag, variable or build tag. HTTPS only; a plain-HTTP endpoint is refused at start (`config_refused`, `token_endpoint`). |
 | H5 | **The access token is written to the token volume, mode 0600, in one step**: a temporary file in the same directory with the mode set before content, whatever the directory's group or inherited bits, renamed over the target. |
-| H6 | **Trade again at a fraction of the returned `expires_in`, with jitter**, a floor against a tiny value, on squawk's own timer (bounded by C4). |
-| H7 | **Exponential back-off with jitter to a cap**, for as long as the pod runs (bounded by C4). During an outage the last token stays until its own expiry, then is removed. |
-| H8 | **squawk opens no listening socket of any kind**: the pod shares one network namespace with the workload's containers, and the kubelet's HTTP and gRPC probes connect to the pod's address, so a loopback-only listener cannot serve them and any other listener would be reachable from the workload. **The probes are exec probes running squawk's own binary** (the image has no shell). **Startup** passes only when a current token is on disk with at least the margin left; **readiness** is as C2 states; **liveness** passes while the refresh loop has ticked within a bound, never on the endpoint's reachability. The loop's evidence of life is kept in squawk's own volume only, never in the token volume. Probe timings allow for sandboxed runtimes' slower timing. |
-| H9 | **The log line carries only fixed fields** (C3): the HTTP status, the OAuth `error` code from a fixed list (RFC 6749 section 5.2's token-endpoint codes plus `server_error` and `temporarily_unavailable`; anything else `other`), and fields squawk computes itself. Never a body, the request, a header, an error string that may embed either, or `error_description`; no mode prints more. **A structural inability to emit, not a redaction.** |
+| H6 | **Trade again at a fraction of the returned `expires_in`, with jitter**, a floor against a tiny value, on squawk's own timer, and **never more than 5 minutes between two attempts, jitter included**. **The rule**: with `E` the `expires_in` of the trade that wrote the token on disk, **the margin `M` is the larger of 30 s and `E`/5**, and a token is current with the margin while at least `M` of `E`, counted from its trade, is left; after a success the next attempt is due at a fraction of `E` drawn with jitter between 0.5 and 0.7, but **no later than `E` − `M`** and **no later than 5 minutes less squawk's own bound on one attempt's request, which covers reading the projected token file and the request together, counted from the attempt's start (30 s in v1.1), and less the room it reserves for its own disk writes, its line and its wake-ups (10 s in v1.1), counted from the success's attempt start, so that no two `attempt` lines are more than 5 minutes apart while squawk's own disk writes and wake-ups finish within the reserved room, whatever each request's duration** (the rule back-off keeps, H7), and **no sooner than 10 s** (the floor), the floor prevailing if they meet. |
+| H7 | **Exponential back-off with jitter to a cap of at most 5 minutes, jitter included** (between two `attempt` lines, while squawk's own disk writes and wake-ups finish within the room H6 reserves), for as long as the pod runs; every attempt logs its line (H9). During an outage the last token stays until its own expiry, then is removed (`token_removed`). |
+| H8 | **squawk opens no listening socket of any kind**: the pod shares one network namespace with the workload's containers, and the kubelet's HTTP and gRPC probes connect to the pod's address, so a loopback-only listener cannot serve them and any other listener would be reachable from the workload. **The probes are exec probes running squawk's own binary** (the image has no shell). **Startup** passes when a current access token is on disk with at least the margin left (H6's `M`), or when squawk's own volume records a success earlier in this pod's life (`last_success` not `0`), so the first-start gate holds and a squawk restarted mid-life during an outage is not held. **Readiness** passes once startup has passed and **never falls because a trade fails**, at the endpoint or at a local check. **Liveness** passes while the refresh loop has ticked within a bound, never on the endpoint's reachability. The loop's evidence of life and `last_success` are kept in squawk's own volume only (3.6), never in the token volume. A probe writes nothing to the log, and its output is at most a fixed code from H9's lists. Probe timings allow for sandboxed runtimes' slower timing. |
+| H9 | **The log line.** One structured record per line on standard output; every field a closed code, a number, a timestamp or a version from the build. Every line carries `time`, `event`, `squawk_version` and `contract_version`. **`last_success` is a number**: the Unix time in whole seconds (UTC) of the pod's most recent successful trade, read from squawk's own volume, or `0` before the pod's first success; never a string. **It is the pod's, not the container's**: kept across a restart of squawk's container, starting at `0` with a new pod (3.6), so a restarted container's `start` line carries the pod's last success. The kinds, fields and closed lists are in "The log line" below. **Never written**: anything in "What squawk never writes" below. **No level or mode widens the line. A structural inability to emit, not a redaction.** Any new line kind, field or class is a contract change. |
 | H10 | **Never forwards a token**: no proxy mode, no socket, no path that copies it anywhere but the contract's file. |
 | H11 | **A long-lived native sidecar on arm64 and x86_64**, exiting cleanly within the grace period; one static binary, no shell. |
 | H12 | **Runs under a sandboxed container runtime (such as gVisor) on both architectures**: no host networking, raw sockets or capabilities; non-root; read-only root; ordinary outbound TCP only. |
-| H13 | **No standing credential, never a secret value.** Inputs: the projected token, the four values of 3.3, the mounted bundle. |
-| H14 | **Fails loudly from outside the pod**: readiness false when a local check fails or the token cannot be written, and the fixed fields naming the failure class. |
-| H15 | **Its version and the contract version are readable from outside without a listener**: in the start log line and by the digest-pinned image the pod runs; any further carrier opens no socket and carries no token. |
+| H13 | **No standing credential, never a secret value, never the store's token.** Inputs: the projected token, the four values of 3.3, the mounted bundle. |
+| H14 | **Fails loudly from outside the pod, without taking a running pod out of service**: at first start, the startup probe holds the pod (H8); at any time, the `attempt` and `token_removed` lines name the failure class (H9), which monitoring reads; a refused configuration exits with `config_refused`. No readiness signal of loss: loss is shown by the line. |
+| H15 | **Its version and the contract version are readable from outside without a listener**: in every log line (H9) and by the digest-pinned image the pod runs; any further carrier opens no socket and carries no token. 1.1 builds report `contract_version` `1.1`. |
 
-## 3. The pair's contract
+### The log line
+
+| `event` | When | Further fields |
+|---|---|---|
+| `start` | Once, at process start. | `last_success` |
+| `config_refused` | At start, if a platform-set value is missing or malformed; squawk then exits. | `config_item`, one of `token_endpoint`, `ca_bundle`, `expected_audience`, `expected_subject`. Never the value itself. |
+| `attempt` | Once per trade attempt, success or failure, at least every 5 minutes while squawk's own disk writes and wake-ups finish within the room H6 reserves. | `outcome` (`success`, `failure`); `failure_class` (absent on success); `http_status` (a number, only when the endpoint answered); `oauth_error` (RFC 6749 section 5.2's token-endpoint codes, `server_error`, `temporarily_unavailable`, else `other`; only on an error answer); `retry_count`; `expires_in` (seconds, success only); `next_attempt` (timestamp); `last_success` |
+| `token_removed` | When an outage outlasts the access token and squawk removes it at its expiry. | `last_success` |
+| `stop` | At clean termination. | `last_success` |
+
+**`failure_class`, closed list**: `no_token_file`, `token_unreadable`, `token_expired`,
+`audience_mismatch`, `subject_mismatch` (the local checks, H1 and H3); `dns`, `connect`, `timeout`,
+`tls` (transport); `http_error` (the endpoint answered other than success; see `http_status` and
+`oauth_error`); `bad_response` (an unparsable answer, one with no token, or one whose `expires_in`
+is larger than a duration holds or whose lifetime, counted from the attempt's start, is over when the
+answer arrives); `write_failed` (the token file, or the success's record in squawk's own volume,
+could not be written). Any new class is a contract change.
+
+### What squawk never writes
+
+- Secret values of any kind (squawk never sees one).
+- Tokens of any kind, whole or in part, and no hash, prefix, suffix or fingerprint of one.
+- Token claims, any of them: no `sub`, `aud`, `iss`, `azp`, `jti`, `kid`, `iat` or `exp` value. A
+  local check's failure is named by its class, never by the values compared.
+- The request or response body, any header, `error_description` or any free text the endpoint returns.
+- Error strings from libraries or the operating system, which may embed the URL, an address or a body.
+- The configuration's values: the endpoint URL, the realm or its issuer, the expected subject, file
+  paths, the CA bundle or any certificate's subject, issuer or fingerprint.
+- Network detail: hostnames, IP addresses, resolved addresses, ports, the peer's TLS details.
+- Anything from the environment or the filesystem beyond the fixed fields above.
+- Debug or verbose output of any kind: no level widens the line.
+
+## 3. The pair's contract (1.1)
 
 What squawk writes, what the secrets agent reads, what the pod provides, and what the platform's
 admission policies set and check. **Separation between the pod's containers is by mount first;
@@ -66,32 +99,40 @@ owners and modes are a second layer, never the barrier.**
 - **The binding to the workload's own client is by `sub`**
   (`system:serviceaccount:<namespace>:<service account>`, exact match), checked locally (H3), never
   sent (H2).
-- **The provisioner's invariant**: a namespace's subject exists as a client only in that namespace's
-  own realm, one client per subject.
+- **The one-realm invariant**: a namespace's subject exists as a client only in that namespace's own
+  realm, one client per subject; the platform makes and removes each workload's client. Where a proxy
+  in front of the authorization server can confine each network path to one realm, that confinement is
+  a second, independent layer.
 
 ### 3.3 The platform sets, squawk reads, the pod may not change
 
 Four values, set by the platform's mutating policy from a per-namespace identity record the
 provisioner writes, and refused by the validating policy if absent or altered:
 
-1. **the token endpoint**, HTTPS;
+1. **the token endpoint**, HTTPS, of the form `https://<the server's name>/realms/<realm>/protocol/openid-connect/token`,
+   the realm the namespace's own;
 2. **the certificate authority bundle**: the issuing chain of the endpoint's certificate alone, from a
    per-namespace source only the provisioner writes;
 3. **the expected audience**: the realm's issuer URL;
 4. **the expected subject**: the client's federated subject.
 
 The validating policy checks, from the identity record and never the pod: the projected token's
-audience equals the realm's issuer URL; the realm is the namespace's own; the expected subject is the
-pod's own service account; the pod's service account is the one the identity record names.
+audience equals the realm's issuer URL; the endpoint's realm path and the audience name the same
+realm; the realm is the namespace's own; **each of these compares whole values**: the endpoint equals,
+exactly, the form above built from the server's name and the namespace's realm, and the audience
+equals, exactly, that realm's issuer URL under the same name, never a prefix, substring or pattern
+match, and nothing parsed out of a value the check has not built; the expected subject is the pod's
+own service account; the pod's service account is the one the identity record names.
 
 squawk reads these from its container's configuration and nothing else; a missing or malformed value
-is a refused start.
+is a refused start (`config_refused`).
 
 ### 3.4 The token volume
 
 - In-memory, **mounted only in squawk's and the agent's containers**.
 - **squawk and the agent run as one fixed non-root UID `U`.** The token file: owner `U`, **mode
-  0600**. squawk writes nothing else there; the agent writes nothing there.
+  0600**. squawk writes nothing else there; the agent writes nothing there and deletes nothing there
+  (3.7 item 1).
 - **`U` is reserved**: the validating policy refuses any workload container running as `U`.
 
 ### 3.5 The rendered-secrets volume, and who reads what
@@ -108,26 +149,38 @@ is a refused start.
 
 ### 3.6 squawk's own volume
 
-A small in-memory volume **mounted only in squawk's container**, for the loop's evidence of life (H8)
-and `last_success` across restarts (C3). Nothing else is written there; no other container mounts it.
+A small in-memory volume **mounted only in squawk's container**, holding **the loop's evidence of
+life and `last_success`** (H8, H9), so both survive a restart of squawk's container within the pod's
+life and start afresh with a new pod. Nothing else is written there; no other container mounts it.
 
 ### 3.7 The agent's reference configuration
 
 The store's own agent, pinned to the store's version, configured **by the platform, never the
-workload's owner**:
+workload's owner**, in configuration the platform owns; the workload's owner sets none of the agent's
+environment or arguments (an environment variable or flag overrides the file's log level):
 
 1. **Login**: JWT auto-auth only, reading the token volume, with the workload's role from the identity
-   record; no fallback login. The setting that deletes the JWT after reading is set false (by default
-   it would delete squawk's token file).
+   record; no fallback login. The setting that deletes the JWT after reading is **set false
+   explicitly**, never left to its default, which would delete squawk's token file on every read; the
+   switch that re-authenticates on new credentials is never set.
 2. **No listener and no API proxy.**
-3. **No token sink and no cache.**
+3. **No token sink and no cache of either kind.**
 4. **Templates generated by the platform** from a declarative list (store path, key, file name), never
-   free-form template text; templates place values only; no template runs a command.
+   free-form template text; **templates place values only, never compute on them** (no parsing,
+   arithmetic or plugin on a secret value); no template runs a command.
 5. **Rendered files** as 3.5, the sentinel last.
-6. **TLS to the store always verified** against the store's CA; the store's address set by the
-   platform.
-7. **No token or secret at any log level used**; the log level and format pinned by the platform.
-8. **Never exits on error; retries forever.**
+6. **TLS to the store always verified** against **the store's CA chain alone**, set by the platform
+   from a source only the platform writes and mounted in the agent's container only, never a
+   system-wide bundle; no option to skip verification set by any means (configuration, environment or
+   argument); the store's address set by the platform.
+7. **The log level pinned to `info` and the format to JSON**; never debug or trace in a workload's
+   pod. No token or secret at any level used.
+8. **No cache, API proxy, listener or exec** is added to this configuration without a fresh review.
+9. **Store-token lifetimes are the store's, not the agent's**: the agent renews to the maximum and
+   logs in again, with the current access token, when its store token expires or stops renewing.
+   squawk does nothing with store tokens.
+10. **Never exits on error; retries forever. Its readiness never falls only because a store login
+    fails.**
 
 ### 3.8 Order of start, and a token lost mid-life
 
@@ -138,21 +191,33 @@ containers after.
   agent's startup probe holds the workload's containers until its first complete render. No probes are
   injected into the workload's containers.
 - **The start gate holds at first start only.** If squawk restarts or loses its token while the pod
-  runs, the workload's containers keep running on the files already rendered, and the agent's next
-  login waits on a current token. Readiness is as C2 states; a long gap without a successful trade is
-  for monitoring to alert on, from `last_success` in the log line.
+  runs, the workload's containers keep running on the files already rendered, **and the pod stays
+  ready**: squawk's restarted startup probe passes on its recorded success (H8), and its readiness does
+  not fall. **The loss is signaled by squawk's log line** (`attempt` failures, `token_removed`), which
+  monitoring reads, from `last_success`, to alert on a long gap without a successful trade; the agent's
+  next login waits on a current token.
+- **If the agent restarts mid-life**, its startup probe passes on the sentinel already in the
+  rendered-secrets volume, which lives as long as the pod, so the pod stays ready and the workload's
+  containers keep the files already rendered; its next login waits on a current token and a reachable
+  store.
 
 ### 3.9 What the platform's admission policies set and check
 
-- **The mutating policy adds** the two sidecars and their exec probes; the one projected token volume
+- **The mutating policy adds** the two sidecars and their exec probes (squawk's as H8; the agent's
+  startup probe holding the workload's containers until the first complete render and passing on the
+  sentinel after an agent restart; no probe in the workload's containers); the one projected token volume
   (squawk only); the token volume (squawk and the agent); squawk's own volume (squawk only); the
   rendered-secrets volume (agent read-write, workload containers read-only); `U`; `G`; the four values
-  of 3.3; the agent's configuration and generated templates; the digest-pinned images; every identity
-  value from the per-namespace record.
+  of 3.3; the agent's configuration (3.7) and generated templates; the store's CA chain for the agent,
+  in the agent's container only; the digest-pinned images; every identity value from the per-namespace
+  record.
 - **The validating policy refuses** a pod that, after mutation: lacks the pair or carries it altered;
-  carries any other projected service-account token volume; mounts any of the four volumes or the
-  projected token other than as above, or by sub-path; shares the process namespace; runs a workload
-  container as `U`; fails any of 3.3's checks; or references an unpinned image.
+  carries a container named `squawk` that is not the injected one; carries any other projected
+  service-account token volume; mounts any of the four volumes or the projected token other than as
+  above, or by sub-path; shares the process namespace; runs a workload container as `U`; fails any of
+  3.3's checks; changes the agent's log level or format, or sets its environment or arguments; alters
+  the store's CA chain for the agent or mounts it in another container; or references an unpinned
+  image. Every rule matches squawk by its exact name, never a prefix or pattern.
 
 ### 3.10 Enrollment
 
@@ -160,8 +225,9 @@ containers after.
   endpoint. A projected token can be replayed at the endpoint until it expires, so a cleartext leg
   exposes it. squawk cannot see a leg behind the endpoint it verifies, so this is the platform's
   enrollment gate.
-- **No realm administrator holds a right that can mint workload identities** (changing the identity
-  provider's keys or a client's federated subject) from outside the cluster.
+- Where a realm administrator holds a right that can mint workload identities (changing the identity
+  provider's keys or a client's federated subject), that administrator can impersonate the realm's
+  workloads; the platform decides whether to remove such rights before enrolling workloads.
 
 ## 4. The fake-endpoint suite (CI; no credential; both architectures)
 
@@ -173,80 +239,61 @@ around the log guard and must fail the same assertion.
 1. Request shape exactly as H2.
 2. Re-read per request across a kubelet-style symlink swap.
 3. Trailing newline trimmed.
-4. Local checks (wrong `aud`, wrong `sub`, past `exp`): never sent, not ready, check named. An old
-   `iat` with a current `exp` **is** sent (C1).
+4. Local checks (wrong `aud`, wrong `sub`, past `exp`): never sent, the class named; **a token with an
+   old `iat` but a future `exp` is sent** (H1 checks no `iat`).
 5. Success: mode 0600 even under a group-owned setgid directory, written atomically, next trade by
-   the margin rule, floor holds.
+   H6's rule (never later than `expires_in` less the margin or 5 minutes less the request bound (the
+   token-file read and the request together) and the reserved room, counted from the success's
+   attempt start), with the expected result for each lifetime:
+   **30 s**: `M` 30 s, so `E` − `M` is 0 s, below the 10 s floor, and the next trade is exactly 10 s
+   after the success (the floor governs); **300 s**: `M` 60 s, the band 150 s to 210 s lies inside
+   `E` − `M` (240 s) and the ceiling (260 s with squawk's 30 s request bound and 10 s of room), so the
+   next trade falls between 150 s and 210 s (the band governs); **600 s**: `M` 120 s, the band 300 s
+   to 420 s against `E` − `M` (480 s) and the ceiling, so the next trade is exactly the ceiling: 5
+   minutes less the request bound and the reserved room (260 s with squawk's 30 s request bound and
+   10 s of room; the ceiling governs); the floor holds. The suite exercises the condition: a run whose
+   disk writes and wake-ups take up to the reserved room keeps every gap between `attempt` lines
+   within 5 minutes, and one whose writes and wake-ups exceed it is shown to break it.
 6. Error answers (400 with a canary `error_description`, 401, 403, 500, 502 HTML, unparsable 200, 200
    without a token): status and listed code or `other` only.
 7. Transport: refused, slow, hung, untrusted certificate, certificate outside the mounted chain, plain
    HTTP refused at start.
-8. Back-off progression and cap.
-9. Outage: token kept until its expiry, then removed.
-10. Probes: startup, readiness (C2) and liveness as H8; liveness fails only when the loop stalls.
-11. No listening socket: squawk's process holds none at any point.
-12. Clean termination, no partial file.
+8. Back-off progression and cap; **no two attempts more than 5 minutes apart, jitter included**, in
+   back-off and in steady re-trading, while squawk's own disk writes and wake-ups finish within the
+   room H6 reserves.
+9. Outage: token kept until its expiry, then removed, with a `token_removed` line.
+10. **Probes**: startup passes on a current token, and on a recorded `last_success` after a container
+    restart with no token; **startup fails while no success is recorded (`last_success` `0`) and (i)
+    no token is on disk, (ii) the token on disk has less than the margin left (with `expires_in`
+    300 s, a token with 59 s left fails and one with 61 s left passes), or (iii) the token on disk is
+    past its expiry**; **readiness, once startup has passed, stays passing through every trade
+    failure** (endpoint errors, transport failures, local-check failures, the token removed); liveness
+    fails only when the loop stalls; probe output is a fixed code only.
+11. **No listening socket**: squawk's process holds none at any point in the suite.
+12. Clean termination, no partial file, a `stop` line.
 13. Nothing else written to the token volume.
-14. Versions in the start log line.
-
-Also: `last_success` survives a restart (C3); no interval between attempts over 5 minutes, jitter
-included, at the cap (C4); every line kind's fields exactly as C3.
+14. Versions in every line, `contract_version` `1.1`.
+15. **The line's schema**: every line of every test has exactly its kind's fields (H9), each `event`,
+    `outcome`, `failure_class`, `oauth_error` and `config_item` from its closed list; `last_success`
+    an integer on every line that carries it; each `config_item` refusal exits.
+16. **`last_success` across a restart**: kept in squawk's own volume, read at `start`, `0` only before
+    the pod's first success, and a restarted container's first line carrying the value recorded
+    before the restart.
+17. **Probes write nothing to the log.**
 
 ## 5. Build
 
-1. **Go**, one static binary, no cgo, arm64 and x86_64; dependencies minimal, pinned, and each one's
-   license and advisories recorded before it is added.
+1. **Go**, one static binary, no cgo, arm64 and x86_64, built with the exact toolchain named in
+   `go.mod`; dependencies minimal, pinned, and each one's license and advisories recorded before it is
+   added.
 2. **The image**: scratch (or distroless), running as `U`, read-only root, no shell; multi-architecture;
    signed, with the signing trust named before the first release; SBOM and build provenance with each
    image; consumed by digest, never a floating tag.
 3. **CI holds no credential and never reaches a real token endpoint or store**; its tests are section 4.
+4. **Every change to token handling is reviewed** by an independent reviewer before it merges, and
+   each release is reviewed before any pod uses it.
 
 ## 6. Versioning
 
-Every change to section 3 raises the contract version, and the platform's admission policies are
-updated in the same change set. squawk reports the contract version it implements (H15).
-
-## Accepted for 1.1 and implemented
-
-These four changes to the 1.0 text are accepted for 1.1 and already implemented; until 1.1 is
-written, squawk reports `contract_version` `1.0`.
-
-| # | Change | Replaces |
-|---|---|---|
-| C1 | The local check of the projected token reads `exp` only; there is no separate `iat` age check (the token endpoint enforces the maximum assertion age). | H1's `iat` clause; the suite's stale-`iat` case becomes: an old `iat` with a current `exp` is sent. |
-| C2 | **Readiness never falls only because a trade fails** (transport, an error answer, a bad response), nor when the access token is removed at its expiry during an outage. Readiness is false while a local check fails (no or unreadable projected token, past `exp`, wrong `aud` or `sub`) or the token file cannot be written. Startup is unchanged: it passes only when a current token is on disk with at least the margin left (it holds the agent at first start only). Liveness is unchanged (the loop ticked within its bound). | H8's readiness clause, and 3.8's "the loss is signaled by readiness". |
-| C3 | **The log line**: one structured record per line on standard output; the five kinds (`start`, `config_refused`, `attempt`, `token_removed`, `stop`) with the fields below; the closed `failure_class` list; nothing from the list of what squawk never writes. `last_success` is kept across restarts in squawk's own volume (3.6). Probes write nothing to the log; a probe's output is at most a fixed code from the same lists. | The 1.0 field list of H9. |
-| C4 | **No interval between two trade attempts exceeds 5 minutes, jitter included**: the re-trade timer and the back-off cap are both bounded so. | H6 and H7's unbounded fraction and cap. |
-
-### C3's line kinds and fields
-
-Every line carries `time`, `event`, `squawk_version` and `contract_version`. The remaining fields by
-kind:
-
-| `event` | When | Further fields |
-|---|---|---|
-| `start` | Once, at process start. | `last_success` (from squawk's own volume, or `none`) |
-| `config_refused` | At start, if a platform-set value is missing or malformed; squawk then exits. | `config_item`, one of `token_endpoint`, `ca_bundle`, `expected_audience`, `expected_subject`. Never the value itself. |
-| `attempt` | Once per trade attempt, success or failure, at least every 5 minutes. | `outcome` (`success`, `failure`); `failure_class` (failure only); `http_status` (only when the endpoint answered); `oauth_error` (RFC 6749 section 5.2's token-endpoint codes, `server_error`, `temporarily_unavailable`, else `other`; only on an error answer); `retry_count`; `expires_in` (seconds, success only); `next_attempt`; `last_success` (or `none` before the first success) |
-| `token_removed` | When an outage outlasts the access token and squawk removes it at its expiry. | `last_success` |
-| `stop` | At clean termination. | `last_success` |
-
-**`failure_class`, closed list**: `no_token_file`, `token_unreadable`, `token_expired`,
-`audience_mismatch`, `subject_mismatch` (the local checks); `dns`, `connect`, `timeout`, `tls`
-(transport); `http_error` (the endpoint answered other than success; see `http_status` and
-`oauth_error`); `bad_response` (an unparsable answer, or one with no token); `write_failed` (the token
-file could not be written). Any new class is a contract change.
-
-### What squawk never writes
-
-- Secret values of any kind (squawk never sees one).
-- Tokens of any kind, whole or in part, and no hash, prefix, suffix or fingerprint of one.
-- Token claims, any of them: no `sub`, `aud`, `iss`, `azp`, `jti`, `kid`, `iat` or `exp` value. A
-  local check's failure is named by its class, never by the values compared.
-- The request or response body, any header, `error_description` or any free text the endpoint returns.
-- Error strings from libraries or the operating system, which may embed the URL, an address or a body.
-- The configuration's values: the endpoint URL, the realm or its issuer, the expected subject, file
-  paths, the CA bundle or any certificate's subject, issuer or fingerprint.
-- Network detail: hostnames, IP addresses, resolved addresses, ports, the peer's TLS details.
-- Anything from the environment or the filesystem beyond the fixed fields above.
-- Debug or verbose output of any kind: no level widens the line.
+**1.1.** Every change to section 3 raises the contract version, and the platform's admission policies
+are updated in the same change set. squawk reports the contract version it implements (H15).

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -59,6 +60,55 @@ type proc struct {
 	handler atomic.Value // http.HandlerFunc
 	dir     string
 	stdout  *testauth.SyncBuffer
+	recs    records // what the test's processes must have written
+}
+
+// records is what a process test states its output must hold: the records
+// each kind of line must meet, or no line at all.
+type records struct {
+	mu      sync.Mutex
+	stated  bool
+	noLines bool
+	wants   []testauth.Want
+}
+
+// expect states records the test's output must hold.
+func (r *records) expect(w ...testauth.Want) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stated = true
+	r.wants = append(r.wants, w...)
+}
+
+// expectNoLines states that the test's output holds no line at all.
+func (r *records) expectNoLines() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stated, r.noLines = true, true
+}
+
+// check runs the schema check on out with the records stated. A test that
+// states nothing fails: the check never passes on output nobody described.
+func (r *records) check(t testauth.Reporter, out []byte) {
+	t.Helper()
+	r.mu.Lock()
+	stated, noLines, wants := r.stated, r.noLines, append([]testauth.Want(nil), r.wants...)
+	r.mu.Unlock()
+	switch {
+	case !stated:
+		t.Errorf("the test states no record its processes' output must hold")
+	case noLines:
+		if len(wants) != 0 {
+			t.Errorf("the test states both no line and %d records", len(wants))
+		}
+		// No line means no output at all: the raw output, not the parsed
+		// lines, which skip blank ones.
+		if len(out) != 0 {
+			t.Errorf("a test stating no line wrote %d bytes of output", len(out))
+		}
+	default:
+		testauth.CheckLines(t, out, wants...)
+	}
 }
 
 func newProc(t *testing.T) *proc {
@@ -101,7 +151,7 @@ func newProc(t *testing.T) *proc {
 	t.Cleanup(func() {
 		out := p.stdout.Bytes()
 		testauth.CheckNoSecrets(t, "squawk's output", out, p.all())
-		testauth.CheckLines(t, out)
+		p.recs.check(t, out)
 	})
 	return p
 }
@@ -310,11 +360,31 @@ func waitFor(d time.Duration, cond func() bool) bool {
 	return cond()
 }
 
+// successLogged reports whether out holds a complete attempt line whose
+// outcome is success (a line still being written does not count).
+func successLogged(out []byte) bool {
+	if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
+		out = out[:i]
+	} else {
+		return false
+	}
+	for _, b := range bytes.Split(out, []byte("\n")) {
+		var l map[string]any
+		if json.Unmarshal(b, &l) == nil && l["event"] == "attempt" && l["outcome"] == "success" {
+			return true
+		}
+	}
+	return false
+}
+
 // Items 10, 11, 12 and 14 through the binary: the start line's versions, the
 // probe commands, no listening socket at any sample, and a clean exit on
 // SIGTERM with the stop line last and only the token file left.
 func TestProcessLifecycle(t *testing.T) {
 	p := newProc(t)
+	// Two runs: the first trades, the second fails its local check.
+	p.recs.expect(testauth.Exactly("start", 2), testauth.Exactly("stop", 2),
+		testauth.AtLeast("attempt/success", 1), testauth.AtLeast("attempt/failure", 1))
 	if code, out := p.probe("startup"); code != 1 || out != "" {
 		t.Errorf("startup before any run = %d %q, want 1 and no output", code, out)
 	}
@@ -330,12 +400,20 @@ func TestProcessLifecycle(t *testing.T) {
 	if !waitFor(10*time.Second, func() bool { _, err := os.Stat(token); return err == nil }) {
 		t.Fatal("no token file")
 	}
+	// The runner writes the token file before it records the success in
+	// its own volume, which the probes read, and writes the success line
+	// only after that record (the runner's attempt): the probes are asked
+	// once the line is out, not as soon as the file is.
+	if !waitFor(10*time.Second, func() bool { return successLogged(p.stdout.Bytes()) }) {
+		t.Fatal("no success line")
+	}
 	for _, k := range []string{"startup", "readiness", "liveness"} {
 		if code, out := p.probe(k); code != 0 || out != "" {
 			t.Errorf("%s = %d %q, want 0 and no output", k, code, out)
 		}
 	}
-	// A wrong audience on disk: readiness fails with the check's code.
+	// A wrong audience on disk: the line names the check; readiness, once
+	// startup has passed, does not fall (H8, H14).
 	p.writeAssertion(p.claims("https://issuer.example.com/realms/other"))
 	p.setHandler(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
 	// The loop re-trades only after the floor; restart it to attempt now.
@@ -349,8 +427,13 @@ func TestProcessLifecycle(t *testing.T) {
 	}
 	sockets.watch(cmd2.Process.Pid)
 	waitFor(10*time.Second, func() bool { return strings.Contains(string(p.stdout.Bytes()), `"audience_mismatch"`) })
-	if code, out := p.probe("readiness"); code != 1 || out != "audience_mismatch\n" {
-		t.Errorf("readiness with a wrong audience = %d %q", code, out)
+	if code, out := p.probe("readiness"); code != 0 || out != "" {
+		t.Errorf("readiness with a wrong audience = %d %q, want 0 and no output", code, out)
+	}
+	// The restarted container is not held at startup: the pod's success is
+	// recorded in squawk's own volume (H8).
+	if code, out := p.probe("startup"); code != 0 || out != "" {
+		t.Errorf("startup after a restart with a recorded success = %d %q, want 0 and no output", code, out)
 	}
 	if socketsSupported() {
 		if n, err := listeningSockets(cmd2.Process.Pid); err != nil {
@@ -387,7 +470,7 @@ func TestProcessLifecycle(t *testing.T) {
 		t.Fatalf("%d lines", len(lines))
 	}
 	first, last := lines[0], lines[len(lines)-1]
-	if first["event"] != "start" || first["squawk_version"] != logline.SquawkVersion || first["contract_version"] != "1.0" || first["last_success"] != "none" {
+	if first["event"] != "start" || first["squawk_version"] != logline.SquawkVersion || first["contract_version"] != "1.1" || first["last_success"] != float64(0) {
 		t.Errorf("first line %v", first)
 	}
 	if last["event"] != "stop" {
@@ -542,6 +625,9 @@ func TestSocketSamplerRejectsInspectionErrors(t *testing.T) {
 // config_refused naming the item only, exit status 2.
 func TestProcessConfigRefused(t *testing.T) {
 	p := newProc(t)
+	// Five refused starts: each a start and a config_refused line, nothing else.
+	p.recs.expect(testauth.Exactly("start", 5), testauth.Exactly("config_refused", 5),
+		testauth.Exactly("attempt", 0), testauth.Exactly("stop", 0))
 	cases := []struct{ key, value, item string }{
 		{"SQUAWK_TOKEN_ENDPOINT", "", "token_endpoint"},
 		{"SQUAWK_TOKEN_ENDPOINT", "http://127.0.0.1:9/realms/" + p.canary, "token_endpoint"},
@@ -574,11 +660,13 @@ func TestProcessConfigRefused(t *testing.T) {
 
 func TestProcessVersionAndUnknownCommands(t *testing.T) {
 	p := newProc(t)
+	// No loop runs: the sidecar's log holds no line.
+	p.recs.expectNoLines()
 	out, err := p.command(nil, "version").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"squawk_version":"` + logline.SquawkVersion + `","contract_version":"1.0"}` + "\n"
+	want := `{"squawk_version":"` + logline.SquawkVersion + `","contract_version":"1.1"}` + "\n"
 	if string(out) != want {
 		t.Errorf("version printed %q, want %q", out, want)
 	}
@@ -588,5 +676,78 @@ func TestProcessVersionAndUnknownCommands(t *testing.T) {
 		if !errors.As(err, &ee) || ee.ExitCode() != 2 || len(out) != 0 {
 			t.Errorf("%v: %v %q, want status 2 and no output", args, err, out)
 		}
+	}
+}
+
+// Items 10 and 17 through the binary, without the socket sampler: before any
+// success the probes fail with at most a fixed code; after a success, a
+// restarted container whose trades fail on a local check passes all three
+// probes with no output (H8, H14), the line naming the check; the probes'
+// output never reaches the sidecar's log.
+func TestProcessProbes(t *testing.T) {
+	p := newProc(t)
+	// Two runs: the first trades, the second fails its local check.
+	p.recs.expect(testauth.Exactly("start", 2), testauth.Exactly("stop", 2),
+		testauth.AtLeast("attempt/success", 1), testauth.AtLeast("attempt/failure", 1))
+	state := filepath.Join(p.env["SQUAWK_STATE_DIR"], "state.json")
+	now := time.Now().UnixMilli()
+	planted := fmt.Sprintf(`{"last_success_ms":0,"token_expiry_ms":0,"fresh_until_ms":0,"last_tick_ms":%d,"last_failure":"audience_mismatch"}`, now)
+	if err := os.WriteFile(state, []byte(planted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"startup", "readiness"} {
+		if code, out := p.probe(k); code != 1 || out != "audience_mismatch\n" {
+			t.Errorf("%s with no success and a local check failing = %d %q, want 1 audience_mismatch", k, code, out)
+		}
+	}
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	run := func() *exec.Cmd {
+		cmd := p.command(p.env)
+		cmd.Stdout = p.stdout
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	stop := func(cmd *exec.Cmd) {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("exit after SIGTERM: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("no exit within 5 s of SIGTERM")
+		}
+	}
+	cmd := run()
+	if !waitFor(10*time.Second, func() bool { return strings.Contains(string(p.stdout.Bytes()), `"outcome":"success"`) }) {
+		t.Fatal("no success")
+	}
+	stop(cmd)
+	p.writeAssertion(p.claims("https://issuer.example.com/realms/other"))
+	p.setHandler(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
+	cmd = run()
+	if !waitFor(10*time.Second, func() bool { return strings.Contains(string(p.stdout.Bytes()), `"audience_mismatch"`) }) {
+		t.Fatal("no audience_mismatch line")
+	}
+	for _, k := range []string{"startup", "readiness", "liveness"} {
+		if code, out := p.probe(k); code != 0 || out != "" {
+			t.Errorf("%s after a success with a local check failing = %d %q, want 0 and no output", k, code, out)
+		}
+	}
+	stop(cmd)
+	for _, m := range testauth.Lines(t, p.stdout.Bytes()) {
+		if _, ok := m["event"]; !ok {
+			t.Error("a line without an event in the sidecar's log")
+		}
+	}
+	if strings.Contains(string(p.stdout.Bytes()), "audience_mismatch\n") {
+		t.Error("a probe's output reached the sidecar's log")
 	}
 }

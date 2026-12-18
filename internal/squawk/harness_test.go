@@ -49,6 +49,8 @@ type harness struct {
 	secrets []string
 	reqs    []recorded
 	handler http.HandlerFunc
+	runs    int             // loops started (each writes one start line and, stopped, one stop line)
+	wants   []testauth.Want // the records the scenario states it must produce
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -100,9 +102,41 @@ func newHarness(t *testing.T) *harness {
 		h.stop()
 		out := h.log.Bytes()
 		testauth.CheckNoSecrets(t, "squawk's log", out, h.allSecrets())
-		testauth.CheckLines(t, out)
+		h.checkRecords(out)
 	})
 	return h
+}
+
+// expect states records the scenario must produce, beside the start and
+// stop line of each loop it ran, which the harness states itself.
+func (h *harness) expect(w ...testauth.Want) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.wants = append(h.wants, w...)
+}
+
+// checkRecords runs the schema check with the records the scenario states.
+// A scenario that ran no loop and states no record must have written
+// nothing at all: not a line, not a blank line.
+func (h *harness) checkRecords(out []byte) {
+	h.t.Helper()
+	h.checkRecordsTo(h.t, out)
+}
+
+// checkRecordsTo is checkRecords reporting to t.
+func (h *harness) checkRecordsTo(t testauth.Reporter, out []byte) {
+	t.Helper()
+	h.mu.Lock()
+	runs, wants := h.runs, append([]testauth.Want(nil), h.wants...)
+	h.mu.Unlock()
+	if runs == 0 && len(wants) == 0 {
+		if len(out) != 0 {
+			t.Errorf("a scenario that ran no loop wrote %d bytes", len(out))
+		}
+		return
+	}
+	wants = append(wants, testauth.Exactly("start", runs), testauth.Exactly("stop", runs))
+	testauth.CheckLines(t, out, wants...)
 }
 
 func (h *harness) addSecret(s string) {
@@ -201,13 +235,22 @@ func (h *harness) writeAssertionRaw(content string) {
 	}
 }
 
+// recordEarlierSuccess records in squawk's own volume a success a minute ago,
+// with no token on disk: a container restarted after startup had passed.
+func (h *harness) recordEarlierSuccess() {
+	h.t.Helper()
+	if err := saveState(h.cfg.StateDir, state{LastSuccess: ms(time.Now().Add(-time.Minute))}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 // testPolicy is fast back-off and ticks, a long re-trade floor (so a test
 // sees one success unless it lowers Floor), and the real MaxInterval.
 func testPolicy() Policy {
 	return Policy{
 		Fraction: 0.6, Jitter: 0.1, Floor: 10 * time.Second,
 		BackoffBase: 20 * time.Millisecond, BackoffCap: 80 * time.Millisecond, BackoffJitter: 0.25,
-		Margin: 30 * time.Second, Tick: 10 * time.Millisecond, LiveBound: 2 * time.Second,
+		Tick: 10 * time.Millisecond, LiveBound: 2 * time.Second,
 		RequestTimeout: 1 * time.Second,
 	}
 }
@@ -224,6 +267,9 @@ func (h *harness) run(r *Runner) {
 	h.stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel, h.done = cancel, make(chan struct{})
+	h.mu.Lock()
+	h.runs++
+	h.mu.Unlock()
 	r.Log.Start(LastSuccessFromState(h.cfg.StateDir))
 	done := h.done
 	go func() { r.Run(ctx); close(done) }()
@@ -297,6 +343,7 @@ func waitFor(d time.Duration, cond func() bool) bool {
 // waitAttempts waits for at least n attempt lines and returns them.
 func (h *harness) waitAttempts(n int) []map[string]any {
 	h.t.Helper()
+	h.expect(testauth.AtLeast("attempt", n))
 	if !waitFor(10*time.Second, func() bool { return len(h.attempts()) >= n }) {
 		h.t.Fatalf("saw %d attempt lines, want at least %d", len(h.attempts()), n)
 	}

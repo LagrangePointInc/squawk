@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/pem"
+	"fmt"
 	"math"
 	mrand "math/rand/v2"
 	"net"
@@ -148,8 +149,9 @@ func TestTrailingNewlineTrimmed(t *testing.T) {
 	}
 }
 
-// Item 4 (with C1): a failed local check is never sent, readiness is false
-// and the line names the check; an old iat with a current exp is sent.
+// Item 4 (with H1): a failed local check is never sent and the line names
+// the check; with no success yet (startup never passed) readiness fails with
+// the check's code; an old iat with a current exp is sent.
 func TestLocalChecks(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -204,7 +206,7 @@ func TestLocalChecks(t *testing.T) {
 			}
 		})
 	}
-	t.Run("old iat with current exp is sent (C1)", func(t *testing.T) {
+	t.Run("old iat with current exp is sent (H1)", func(t *testing.T) {
 		h := newHarness(t)
 		c := h.goodClaims()
 		c["iat"] = time.Now().Add(-72 * time.Hour).Unix()
@@ -431,6 +433,7 @@ func TestErrorAnswers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.setHandler(answer(tc.status, tc.ctype, strings.ReplaceAll(tc.body, "CANARY", h.canary)))
+			h.recordEarlierSuccess()
 			h.start(testPolicy())
 			a := h.waitAttempts(1)[0]
 			h.stop()
@@ -441,8 +444,8 @@ func TestErrorAnswers(t *testing.T) {
 			if _, err := os.Stat(h.cfg.Token); err == nil {
 				t.Error("a token file exists after a failed trade")
 			}
-			if ok, _ := h.probe(ProbeReadiness); !ok {
-				t.Error("readiness fell because a trade failed (C2)")
+			if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+				t.Errorf("readiness = %v %q after a failed trade, want pass (H8, H14)", ok, code)
 			}
 		})
 	}
@@ -475,6 +478,7 @@ func TestTransportFailures(t *testing.T) {
 		t.Helper()
 		h.cfg.TokenEndpoint = endpoint
 		h.addSecret(endpoint)
+		h.recordEarlierSuccess()
 		h.start(testPolicy())
 		a := h.waitAttempts(1)[0]
 		h.stop()
@@ -482,8 +486,8 @@ func TestTransportFailures(t *testing.T) {
 		if _, ok := a["http_status"]; ok {
 			t.Error("http_status on a transport failure")
 		}
-		if ok, _ := h.probe(ProbeReadiness); !ok {
-			t.Error("readiness fell because the transport failed (C2)")
+		if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+			t.Errorf("readiness = %v %q after a transport failure, want pass (H8, H14)", ok, code)
 		}
 	}
 	path := func(h *harness) string { return "/realms/" + h.canary + "/protocol/openid-connect/token" }
@@ -591,31 +595,75 @@ func TestBackoffProgressionAndCap(t *testing.T) {
 			}
 		}
 	}
-	h := newHarness(t)
-	h.setHandler(answer(500, "application/json", `{"error":"server_error"}`))
-	h.start(p)
-	a := h.waitAttempts(8)
-	h.stop()
-	for i, m := range a[:8] {
-		want(t, "retry_count", num(m, "retry_count"), i)
-		base := p.BackoffBase << i
-		if base > p.BackoffCap {
-			base = p.BackoffCap
-		}
-		gap := ts(t, m, "next_attempt").Sub(ts(t, m, "time"))
-		lo, hi := time.Duration(float64(base)*0.75)-15*time.Millisecond, time.Duration(float64(base)*1.25)+2*time.Millisecond
-		if gap < lo || gap > hi {
-			t.Errorf("attempt %d: next in %v, want %v to %v", i, gap, lo, hi)
-		}
+	// The wait is counted from the attempt's end as the runner read it (its
+	// Now seam: the last time read before the attempt's line), not from the
+	// line's time, which follows the attempt's fsync'd writes; with a slow
+	// state write those writes would spend the tolerance (F5).
+	for _, slow := range []time.Duration{0, 30 * time.Millisecond} {
+		t.Run(fmt.Sprintf("state write %v", slow), func(t *testing.T) {
+			h := newHarness(t)
+			h.setHandler(answer(500, "application/json", `{"error":"server_error"}`))
+			var mu sync.Mutex
+			var last time.Time
+			var ends []time.Time
+			w := writerFunc(func(b []byte) (int, error) {
+				mu.Lock()
+				if bytes.Contains(b, []byte(`"event":"attempt"`)) {
+					ends = append(ends, last)
+				}
+				mu.Unlock()
+				return h.log.Write(b)
+			})
+			h.run(&Runner{Cfg: h.cfg, Policy: p, Log: logline.New(w, time.Now),
+				Now: func() time.Time {
+					t := time.Now()
+					mu.Lock()
+					last = t
+					mu.Unlock()
+					return t
+				},
+				saveFn: func(dir string, s state) error {
+					time.Sleep(slow)
+					return saveState(dir, s)
+				}})
+			a := h.waitAttempts(8)
+			h.stop()
+			mu.Lock()
+			e := append([]time.Time(nil), ends...)
+			mu.Unlock()
+			for i, m := range a[:8] {
+				want(t, "retry_count", num(m, "retry_count"), i)
+				base := p.BackoffBase << i
+				if base > p.BackoffCap {
+					base = p.BackoffCap
+				}
+				gap := ts(t, m, "next_attempt").Sub(e[i])
+				lo, hi := time.Duration(float64(base)*0.75)-15*time.Millisecond, time.Duration(float64(base)*1.25)+2*time.Millisecond
+				if gap < lo || gap > hi {
+					t.Errorf("attempt %d: next in %v, want %v to %v", i, gap, lo, hi)
+				}
+			}
+		})
 	}
 }
+
+// writerFunc is an io.Writer from a function.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
 // Item 9: during an outage the token stays until its expiry, then is removed.
 func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	h := newHarness(t)
 	var calls atomic.Int32
+	var issued, last, started atomic.Int64
 	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
+			// The token's own expiry is counted from when the endpoint
+			// issues it; squawk counts it from the attempt's start, which is
+			// no later: the last time the runner read before its request.
+			started.Store(last.Load())
+			issued.Store(time.Now().UnixNano())
 			h.success(2)(w, r)
 			return
 		}
@@ -624,12 +672,25 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	p := testPolicy()
 	p.Floor = 100 * time.Millisecond
 	p.BackoffBase, p.BackoffCap = 50*time.Millisecond, 100*time.Millisecond
-	h.start(p)
+	// A time read before the loop starts is not the attempt's start: the
+	// gap between them is widened here, and the bound below is taken from
+	// the start the runner itself read (its Now seam), not from this.
+	sent := time.Now()
+	time.Sleep(300 * time.Millisecond)
+	h.run(&Runner{Cfg: h.cfg, Policy: p, Log: h.logger, Now: func() time.Time {
+		t := time.Now()
+		last.Store(t.UnixNano())
+		return t
+	}})
 	a := h.waitAttempts(1)
 	want(t, "outcome", a[0]["outcome"], "success")
-	got := ts(t, a[0], "time")
-	expiry := got.Add(2 * time.Second)
-	for time.Until(expiry) > 300*time.Millisecond {
+	start := time.Unix(0, started.Load())
+	if start.Sub(sent) < 300*time.Millisecond {
+		t.Fatalf("the attempt started %v after the time read before the loop, want at least 300ms", start.Sub(sent))
+	}
+	expiry := time.Unix(0, issued.Load()).Add(2 * time.Second)
+	earliest := start.Add(2 * time.Second)
+	for time.Until(earliest) > 300*time.Millisecond {
 		if _, err := os.Stat(h.cfg.Token); err != nil {
 			t.Fatal("the token was removed before its expiry")
 		}
@@ -650,8 +711,12 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 	}
 	for _, m := range h.lines() {
 		if m["event"] == "token_removed" {
-			if at := ts(t, m, "time"); at.Before(expiry.Add(-2 * time.Millisecond)) {
-				t.Errorf("removed at %v, before the expiry %v", at, expiry)
+			at := ts(t, m, "time")
+			if at.Before(earliest.Add(-2 * time.Millisecond)) {
+				t.Errorf("removed at %v, before its life counted from the attempt's start %v", at, earliest)
+			}
+			if late := at.Sub(expiry); late > p.Tick+500*time.Millisecond {
+				t.Errorf("removed %v after the token's own expiry", late)
 			}
 			want(t, "last_success", m["last_success"], a[0]["last_success"])
 		}
@@ -666,10 +731,13 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 		t.Errorf("%d failed attempts during the outage, want several", failures)
 	}
 	if ok, _ := h.probe(ProbeReadiness); !ok {
-		t.Error("readiness fell when the token was removed during an outage (C2)")
+		t.Error("readiness fell when the token was removed during an outage (H8)")
 	}
-	if ok, _ := h.probe(ProbeStartup); ok {
-		t.Error("startup passes with no token on disk")
+	// The token is gone but the pod's success is recorded: a squawk
+	// restarted now is not held at startup (H8), and readiness has not
+	// fallen (H8, H14); the loss shows in the lines above.
+	if ok, code := h.probe(ProbeStartup); !ok || code != "" {
+		t.Errorf("startup = %v %q with a recorded success and no token, want pass", ok, code)
 	}
 }
 
@@ -722,8 +790,13 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 	if st, _ := loadState(h.cfg.StateDir); st.TokenExpiry == 0 {
 		t.Error("the expiry is no longer pending after a failed removal")
 	}
-	if ok, _ := h.probe(ProbeStartup); ok {
-		t.Error("startup passes with an expired token on disk")
+	// The expired token on disk is not current; startup passes on the pod's
+	// recorded success alone (H8).
+	if st, _ := loadState(h.cfg.StateDir); currentWithMargin(h.cfg.Paths, st, time.Now()) {
+		t.Error("an expired token on disk counts as current")
+	}
+	if ok, code := h.probe(ProbeStartup); !ok || code != "" {
+		t.Errorf("startup = %v %q with a recorded success, want pass", ok, code)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -754,11 +827,11 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 		t.Error("no attempts during the outage after the expiry")
 	}
 	if ok, _ := h.probe(ProbeReadiness); !ok {
-		t.Error("readiness fell when the token was removed during an outage (C2)")
+		t.Error("readiness fell when the token was removed during an outage (H8)")
 	}
 }
 
-// Item 10 (with C2): the probes.
+// Item 10 (H8): the probes.
 func TestProbes(t *testing.T) {
 	h := newHarness(t)
 	for _, p := range []Probe{ProbeStartup, ProbeReadiness, ProbeLiveness} {
@@ -773,7 +846,7 @@ func TestProbes(t *testing.T) {
 			t.Errorf("probe %d = %v %q after a success, want pass", p, ok, code)
 		}
 	}
-	// The endpoint fails: readiness and liveness hold (C2).
+	// The endpoint fails: readiness and liveness hold (H8).
 	h.setHandler(answer(500, "text/html", h.canary))
 	h.writeAssertion(h.goodClaims())
 	h.stop()
@@ -782,18 +855,19 @@ func TestProbes(t *testing.T) {
 	h.start(p)
 	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "http_error" })
 	if ok, _ := h.probe(ProbeReadiness); !ok {
-		t.Error("readiness fell on a failed trade (C2)")
+		t.Error("readiness fell on a failed trade (H8)")
 	}
 	if ok, _ := h.probe(ProbeLiveness); !ok {
 		t.Error("liveness fell on a failed trade")
 	}
-	// A local check fails: readiness falls and names the check.
+	// A local check fails: readiness does not fall (H8, H14); the line
+	// names the check.
 	c := h.goodClaims()
 	c["aud"] = "https://issuer.example.com/realms/other"
 	h.writeAssertion(c)
 	waitFor(5*time.Second, func() bool { a := h.attempts(); return a[len(a)-1]["failure_class"] == "audience_mismatch" })
-	if ok, code := h.probe(ProbeReadiness); ok || code != "audience_mismatch" {
-		t.Errorf("readiness = %v %q with a wrong audience", ok, code)
+	if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
+		t.Errorf("readiness = %v %q with a wrong audience, want pass", ok, code)
 	}
 	// Recovered.
 	h.setHandler(h.success(300))
@@ -811,8 +885,16 @@ func TestProbes(t *testing.T) {
 	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, pol, time.Now().Add(pol.LiveBound+time.Second)); ok {
 		t.Error("liveness passes with the loop stalled past the bound")
 	}
-	// Startup fails once less than the margin is left.
+	// With no success recorded, startup fails once less than the margin is
+	// left (TestStartupProbe holds the exact cases).
 	st, _ := loadState(h.cfg.StateDir)
+	st.LastSuccess = 0
+	if err := saveState(h.cfg.StateDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := Check(ProbeStartup, h.cfg.Paths, pol, fromMS(st.FreshUntil)); !ok {
+		t.Error("startup fails with exactly the margin left")
+	}
 	if ok, _ := Check(ProbeStartup, h.cfg.Paths, pol, fromMS(st.FreshUntil).Add(time.Millisecond)); ok {
 		t.Error("startup passes with less than the margin left")
 	}
@@ -870,71 +952,6 @@ func TestLivenessHoldsWhileEndpointHangs(t *testing.T) {
 	}
 	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, p, time.Now()); !ok {
 		t.Error("liveness failed after the timeout")
-	}
-}
-
-// C2: readiness falls when the token file cannot be written, and stays down
-// through later failed trades until a write succeeds.
-func TestReadinessFallsWhenTokenCannotBeWritten(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("skipped as root: a read-only directory does not stop root writing")
-	}
-	h := newHarness(t)
-	dir := filepath.Dir(h.cfg.Token)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	var phase atomic.Int32 // 0: success answers; 1: HTTP 500; 2: success again
-	h.setHandler(func(w http.ResponseWriter, r *http.Request) {
-		if phase.Load() == 1 {
-			answer(500, "application/json", `{"error":"server_error"}`)(w, r)
-			return
-		}
-		h.success(300)(w, r)
-	})
-	h.start(testPolicy())
-	a := h.waitAttempts(1)[0]
-	want(t, "failure_class", a["failure_class"], "write_failed")
-	want(t, "http_status", num(a, "http_status"), 200)
-	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
-		t.Errorf("readiness = %v %q, want false write_failed", ok, code)
-	}
-	// The endpoint now fails while the directory is still not writable: no
-	// write is tried, and readiness stays down.
-	phase.Store(1)
-	n := len(h.attempts())
-	if !waitFor(5*time.Second, func() bool {
-		l := h.attempts()
-		return len(l) > n+1 && l[len(l)-1]["failure_class"] == "http_error"
-	}) {
-		t.Fatal("no http_error attempt after the failed write")
-	}
-	if ok, code := h.probe(ProbeReadiness); ok || code != "write_failed" {
-		t.Errorf("readiness after an endpoint failure with the write unresolved = %v %q, want false write_failed", ok, code)
-	}
-	// The directory is writable again but the endpoint still fails: nothing
-	// has been written yet, so readiness stays down.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	n = len(h.attempts())
-	if !waitFor(5*time.Second, func() bool { return len(h.attempts()) > n+1 }) {
-		t.Fatal("no further attempts")
-	}
-	if ok, _ := h.probe(ProbeReadiness); ok {
-		t.Error("readiness passes before any write has succeeded")
-	}
-	// Recovery: a trade succeeds and its token is written; readiness passes.
-	phase.Store(2)
-	if !waitFor(5*time.Second, func() bool { l := h.attempts(); return l[len(l)-1]["outcome"] == "success" }) {
-		t.Fatal("no successful attempt after recovery")
-	}
-	if _, err := os.Stat(h.cfg.Token); err != nil {
-		t.Fatal("no token file after recovery")
-	}
-	if ok, code := h.probe(ProbeReadiness); !ok || code != "" {
-		t.Errorf("readiness after a successful write = %v %q, want pass", ok, code)
 	}
 }
 
@@ -1072,7 +1089,7 @@ func TestTokenVolumeHoldsOnlyTheToken(t *testing.T) {
 	}
 }
 
-// Item 14 and C3: the start line carries both versions and last_success,
+// Items 14 and 16 (H9, H15): the start line carries both versions and last_success,
 // which survives a restart.
 func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
 	h := newHarness(t)
@@ -1082,8 +1099,11 @@ func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
 	l := h.lines()
 	want(t, "first event", l[0]["event"], "start")
 	want(t, "squawk_version", l[0]["squawk_version"], logline.SquawkVersion)
-	want(t, "contract_version", l[0]["contract_version"], "1.0")
-	want(t, "first last_success", l[0]["last_success"], "none")
+	want(t, "contract_version", l[0]["contract_version"], "1.1")
+	want(t, "first last_success", l[0]["last_success"], 0)
+	if v, _ := a[0]["last_success"].(float64); v <= 0 {
+		t.Fatalf("last_success after a success = %v, want the trade's Unix second", a[0]["last_success"])
+	}
 	h.start(testPolicy())
 	waitFor(5*time.Second, func() bool {
 		n := 0
@@ -1109,7 +1129,7 @@ func TestStartLineAndLastSuccessAcrossRestart(t *testing.T) {
 	}
 }
 
-// C3: every line kind appears with exactly its fields (CheckLines runs at
+// Item 15 (H9): every line kind appears with exactly its fields (CheckLines runs at
 // every harness's end; this test makes each kind appear).
 func TestEveryLineKind(t *testing.T) {
 	h := newHarness(t)
@@ -1158,7 +1178,7 @@ func TestEveryLineKind(t *testing.T) {
 	}
 }
 
-// C4: no interval between attempts exceeds five minutes, jitter included.
+// Item 8 (H6, H7): no interval between attempts exceeds five minutes, jitter included.
 func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	p := DefaultPolicy
 	if mw := p.maxWait(); mw+p.RequestTimeout+scheduleSlack != MaxInterval || mw <= 0 {
@@ -1169,14 +1189,14 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	for i := 0; i < 200000; i++ {
 		r := rng.Float64()
 		life := time.Duration(rng.Int64N(int64(48 * time.Hour)))
-		if d := p.afterSuccess(life, r); d > p.maxWait() || d < 0 {
+		if d := p.afterSuccess(life, r); d > p.maxWait() || d < p.Floor {
 			t.Fatalf("afterSuccess(%v, %v) = %v", life, r, d)
 		}
 		if d := p.afterFailure(rng.IntN(1000), r); d > p.maxWait() || d < 0 {
 			t.Fatalf("afterFailure = %v", d)
 		}
 		// Whatever the request took (up to its bound), the next attempt
-		// starts no later than maxWait after this one started.
+		// after a failure starts no later than maxWait after this one started.
 		end := start.Add(time.Duration(rng.Int64N(int64(p.RequestTimeout) + 1)))
 		d := time.Duration(rng.Int64N(int64(48 * time.Hour)))
 		if next := p.nextAttempt(start, end, d, r); next.Sub(start) > p.maxWait() || next.Before(end) {
@@ -1184,11 +1204,40 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 		}
 	}
 	for _, r := range []float64{0, 0.5, math.Nextafter(1, 0)} {
-		if d := p.afterSuccess(24*time.Hour, r); d > p.maxWait() || d < p.maxWait()*9/10 {
-			t.Errorf("afterSuccess(24h, %v) = %v, want within the last tenth below %v", r, d, p.maxWait())
+		if d := p.afterSuccess(24*time.Hour, r); d != p.maxWait() {
+			t.Errorf("afterSuccess(24h, %v) = %v, want the ceiling %v", r, d, p.maxWait())
 		}
 		if d := p.afterFailure(1<<20, r); d > p.maxWait() {
 			t.Errorf("afterFailure(huge, %v) = %v", r, d)
+		}
+	}
+	// H6's rule at the boundaries: E - M below the floor (the floor
+	// prevails); E - M inside the band; the ceiling.
+	for _, c := range []struct {
+		e    time.Duration
+		r    float64
+		want time.Duration
+	}{
+		{1 * time.Second, 0.5, 10 * time.Second},
+		{30 * time.Second, 0.9, 10 * time.Second},
+		{40 * time.Second, 0, 10 * time.Second},
+		{60 * time.Second, 0.999, 30 * time.Second},
+		{100 * time.Second, 0, 50 * time.Second},
+		{100 * time.Second, 0.999, 69980 * time.Millisecond},
+		{150 * time.Second, 0.999, 104970 * time.Millisecond},
+		{375 * time.Second, 0, 187500 * time.Millisecond},
+		{500 * time.Second, 0.999, 260 * time.Second},
+	} {
+		if d := p.afterSuccess(c.e, c.r); d < c.want-time.Microsecond || d > c.want+time.Microsecond {
+			t.Errorf("afterSuccess(%v, %v) = %v, want %v", c.e, c.r, d, c.want)
+		}
+	}
+	for _, c := range []struct{ e, m time.Duration }{
+		{30 * time.Second, 30 * time.Second}, {150 * time.Second, 30 * time.Second},
+		{300 * time.Second, 60 * time.Second}, {600 * time.Second, 120 * time.Second},
+	} {
+		if m := Margin(c.e); m != c.m {
+			t.Errorf("Margin(%v) = %v, want %v", c.e, m, c.m)
 		}
 	}
 	h := newHarness(t)
@@ -1200,7 +1249,7 @@ func TestNoIntervalOverFiveMinutes(t *testing.T) {
 	}
 }
 
-// C4 through the loop: consecutive attempts, each against an endpoint that
+// Item 8 (H6, H7) through the loop: consecutive attempts, each against an endpoint that
 // takes the whole request bound to answer, start and log no more than five
 // minutes apart, at the jitter's extremes, both after long-lived successes
 // and at the back-off cap. The loop runs on a fake clock with the binary's
@@ -1322,6 +1371,7 @@ func TestConfigRefused(t *testing.T) {
 		}
 		h.logger.ConfigRefused(item)
 	}
+	h.expect(testauth.Exactly("config_refused", len(cases)))
 	if _, _, ok := LoadConfig(func(k string) string { return h.env[k] }); !ok {
 		t.Error("the harness's own configuration is refused")
 	}
@@ -1368,10 +1418,30 @@ func TestCanaryCheckPositiveControl(t *testing.T) {
 			t.Error("a canary routed around the log guard was not detected")
 		}
 	}
+	// The records the clean log holds, stated for every check below.
+	recs := []testauth.Want{testauth.Exactly("start", 1), testauth.AtLeast("attempt", 1), testauth.AtLeast("stop", 1)}
 	rec = &testauth.Recorder{}
-	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.0","last_success":"none","detail":"x"}`+"\n")...))
-	if len(rec.Failures) == 0 {
-		t.Error("a line with an extra field was not detected")
+	for name, bad := range map[string]string{
+		"an extra field":               `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":0,"detail":"x"}`,
+		"last_success a string":        `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":"none"}`,
+		"last_success a timestamp":     `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":"2026-01-01T00:00:00.000Z"}`,
+		"last_success a fraction":      `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":1.5}`,
+		"last_success negative":        `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":-1}`,
+		"contract_version not 1.1":     `{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.0","last_success":0}`,
+		"an unlisted failure class":    `{"time":"2026-01-01T00:00:00.000Z","event":"attempt","squawk_version":"0","contract_version":"1.1","outcome":"failure","failure_class":"x","retry_count":0,"next_attempt":"2026-01-01T00:00:00.000Z","last_success":0}`,
+		"an unlisted config item":      `{"time":"2026-01-01T00:00:00.000Z","event":"config_refused","squawk_version":"0","contract_version":"1.1","config_item":"x"}`,
+		"a success without expires_in": `{"time":"2026-01-01T00:00:00.000Z","event":"attempt","squawk_version":"0","contract_version":"1.1","outcome":"success","http_status":200,"retry_count":0,"next_attempt":"2026-01-01T00:00:00.000Z","last_success":0}`,
+	} {
+		rec = &testauth.Recorder{}
+		testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(bad+"\n")...), recs...)
+		if len(rec.Failures) == 0 {
+			t.Errorf("a line with %s was not detected", name)
+		}
+	}
+	rec = &testauth.Recorder{}
+	testauth.CheckLines(rec, append(append([]byte{}, clean...), []byte(`{"time":"2026-01-01T00:00:00.000Z","event":"stop","squawk_version":"0","contract_version":"1.1","last_success":1767225600}`+"\n")...), recs...)
+	if len(rec.Failures) != 0 {
+		t.Error("a well-formed stop line was rejected")
 	}
 }
 

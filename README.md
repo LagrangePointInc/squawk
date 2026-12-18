@@ -7,8 +7,7 @@ access token to a file for a secrets agent in the same pod to log in with.
 
 It holds no standing credential, never sees a secret value, opens no listening socket and
 logs only fixed fields. The requirements and the contract with the pod around it are in
-[CONTRACT.md](CONTRACT.md) (contract version 1.0, with four changes accepted for 1.1 and
-implemented).
+[CONTRACT.md](CONTRACT.md) (contract version 1.1).
 
 **Status: under construction; not released.** There is no published image or binary yet.
 
@@ -35,7 +34,7 @@ probe, not as a refused start:
 |---|---|---|
 | `SQUAWK_ASSERTION_PATH` | `/var/run/secrets/squawk/assertion/token` | the projected token, opened afresh for every attempt (mount the volume whole, never by sub-path) |
 | `SQUAWK_TOKEN_PATH` | `/var/run/squawk/token/token` | the access token squawk writes (mode 0600, by rename); its directory is the token volume |
-| `SQUAWK_STATE_DIR` | `/var/run/squawk/state` | squawk's own volume: the loop's state (`state.json`: timestamps and the last failure class, no token or claim) |
+| `SQUAWK_STATE_DIR` | `/var/run/squawk/state` | squawk's own volume, mounted in squawk's container only and living as long as the pod: the loop's state (`state.json`: the pod's last success, the token's recorded expiry and margin, the loop's last tick and the last failure class; no token or claim) |
 
 The token may be given as `aud` (a string, or an array of exactly that one string) and
 `sub`; `exp` must be in the future. `iat` is not checked (the token endpoint enforces the
@@ -43,19 +42,27 @@ maximum assertion age).
 
 ## Timings
 
+`E` is the `expires_in` of the trade that wrote the token on disk; the margin `M` is the larger
+of 30 s and `E`/5 (contract H6). A trade's time is the start of its attempt.
+
 | What | Value |
 |---|---|
-| Next trade after a success | 0.6 of `expires_in`, plus or minus 0.1 of it (jitter), at least 10 s |
+| Next trade after a success | a fraction of `E` drawn between 0.5 and 0.7 (0.6 plus or minus 0.1), but no later than `E` − `M` and no later than 5 minutes less the request bound and 10 s of reserved room after the trade (260 s), and no sooner than 10 s, the floor prevailing (`E` 30 s: 10 s; `E` 300 s: 150 s to 210 s; `E` 600 s: 260 s) |
 | Back-off after the n-th consecutive failure | 1 s doubled n times, at most 240 s, then plus or minus 25 % |
-| Longest interval between attempts | 5 minutes, jitter included, between attempt starts and between attempt lines: an attempt starts at most 5 minutes less the request bound and 1 s after the previous one started (a longer wait is drawn from the last tenth below that) |
-| One request, connect to last byte | 30 s; redirects are not followed; no proxy is used, whatever the environment says |
+| Longest interval between attempts | 5 minutes, jitter included, between attempt starts and between attempt lines, whatever each request takes, while squawk's own disk writes, its line and its wake-ups between two lines finish within 10 s of reserved room. After a success or a failure the next attempt starts at most 5 minutes less the request bound and the 10 s of room after the previous one started (after a failure a longer wait is drawn from the last tenth below that), so attempt lines are also at most 5 minutes apart |
+| One attempt's token read and request, connect to last byte | 30 s together, counted from the attempt's start (the request gets what the read left; a read that used it all sends no request and fails `timeout`); redirects are not followed; no proxy is used, whatever the environment says |
 | The loop's tick (expiry check, evidence of life) | at least every 5 s |
-| Startup margin | 30 s of the token's life left, or half its life if that is less |
+| Startup margin | `M` of the token's life left, counted from its trade |
 | Liveness bound | the loop ticked within the last 60 s |
 
-During an outage the last access token stays until its expiry, then squawk removes it and
-writes a `token_removed` line. A token file left by an earlier run whose expiry squawk did
-not record is removed at start.
+During an outage the last access token stays until its expiry (`E` counted from the attempt's
+start, before the request was sent, so never later than the endpoint counts it), then squawk removes
+it, at the loop's next tick, and writes a `token_removed` line. A token file left by an earlier run whose
+expiry squawk did not record is removed at start. What squawk's own volume records for the token on disk is
+never later than that token's own expiry: before a token is written whose expiry is earlier than the
+recorded one, the record is lowered first, so a container restarted after failed state writes removes the
+file no later than its own expiry (and earlier, on the safe side, when the recorded expiry was an earlier
+token's).
 
 ## Commands and probes
 
@@ -64,10 +71,10 @@ The image has no shell; the probes run squawk's own binary as exec probes.
 | Command | What |
 |---|---|
 | `squawk` or `squawk run` | the sidecar; exits 0 on SIGTERM or SIGINT after writing a `stop` line |
-| `squawk probe startup` | passes when the token file exists and the token has at least the startup margin left |
-| `squawk probe readiness` | fails only while a local check of the projected token fails or the token file cannot be written; never because a trade failed |
+| `squawk probe startup` | passes when the token file exists and the token has at least the margin left, or when squawk's own volume records a success earlier in this pod's life |
+| `squawk probe readiness` | passes on the same terms as startup, so once startup has passed it never falls: not on a failed trade, a local check's failure, a failed write or the token's removal. Loss shows in the log line |
 | `squawk probe liveness` | passes while the loop ticked within the bound, whatever the token endpoint's state |
-| `squawk version` | one JSON line: `{"squawk_version":"…","contract_version":"1.0"}` |
+| `squawk version` | one JSON line: `{"squawk_version":"…","contract_version":"1.1"}` |
 
 A probe exits 0 when it passes, 1 when it fails, and writes nothing to the log. On failure
 its output is at most one failure class code (for example `audience_mismatch`) and a
@@ -78,8 +85,11 @@ newline. An unknown command exits 2 with no output.
 One JSON object per line on standard output, nothing on standard error. Every line carries
 `time`, `event`, `squawk_version` and `contract_version`; the kinds are `start`,
 `config_refused`, `attempt`, `token_removed` and `stop`, with the fields and closed lists in
-[CONTRACT.md](CONTRACT.md) (C3). Timestamps are UTC, RFC 3339 with milliseconds.
-`retry_count` is the number of consecutive failed attempts before this one.
+[CONTRACT.md](CONTRACT.md) (H9). `time` and `next_attempt` are UTC, RFC 3339 with milliseconds.
+`last_success` is a number: the Unix time in whole seconds of the pod's most recent successful
+trade, or `0` before the first; it is kept in squawk's own volume, so a restarted container's
+`start` line carries it. `retry_count` is the number of consecutive failed attempts before this
+one.
 
 The log layer (`internal/logline`) cannot carry text: its fields are values of types whose
 only instances it declares itself, numbers and timestamps, and it has no method that takes a
@@ -97,7 +107,8 @@ string, an error or bytes.
 
 ## Build and test
 
-Go (the version in `go.mod`), standard library only:
+Go, exactly the toolchain named in `go.mod` (`toolchain go1.27.5`; CI checks it), standard
+library only:
 
 ```
 go vet ./...
@@ -107,5 +118,7 @@ docker build -t squawk:local .
 ```
 
 A few tests need Linux (the setgid directory case and the listening-socket check, which
-reads `/proc`); elsewhere they skip, and CI runs them on Linux x86_64 and arm64. CI builds
+reads `/proc`, IPv6 tables included, and fails closed on a table it cannot read, so it needs a
+kernel with IPv6); one needs a non-root user. Elsewhere they skip, and CI runs them on Linux
+x86_64 and arm64 as a non-root user, failing on any skipped test. CI builds
 the image and runs its version command; it publishes nothing.
