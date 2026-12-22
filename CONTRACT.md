@@ -10,17 +10,17 @@ deployment (names, addresses, lifetimes it chooses, versions it pins) are not in
 
 ## 1. squawk, in one paragraph
 
-A secrets store trusts only an OAuth 2.0 authorization server (Keycloak, in the reference
-deployment). A workload proves itself to that server with its own projected Kubernetes
-service-account token, presented as a JWT-bearer client assertion in one client-credentials request
-(Keycloak's federated client authentication with a Kubernetes identity provider), and the server
-returns a short-lived access token for the workload's own client. The store's agent (OpenBao's agent,
-in the reference deployment) logs in with that access token and renders the workload's secrets into
-the pod's memory. squawk is the piece no product supplies: a small sidecar beside every workload that
-reads the pod's dedicated projected token from its path for every request, makes that one request,
-writes the access token to the pod's in-memory token volume for the agent, and trades again before it
-expires. It never sees a secret value or the store's token, holds no standing credential, **opens no
-listening socket**, and logs only fixed fields of closed form.
+A secrets store trusts only an OAuth 2.0 authorization server (such as Keycloak). A workload proves
+itself to that server with its own projected Kubernetes service-account token, presented as a
+JWT-bearer client assertion in one client-credentials request (Keycloak's federated client
+authentication with a Kubernetes identity provider), and the server returns a short-lived access
+token for the workload's own client. The store's agent (such as OpenBao's agent) logs in with that
+access token and renders the workload's secrets into the pod's memory. squawk is the piece no
+product supplies: a small sidecar beside every workload that reads the pod's dedicated projected
+token from its path for every request, makes that one request, writes the access token to the pod's
+in-memory token volume for the agent, and trades again before it expires. It never sees a secret
+value or the store's token, holds no standing credential, **opens no listening socket**, and logs
+only fixed fields of closed form.
 
 ## 2. Requirements
 
@@ -29,7 +29,7 @@ Every row is a requirement, not a preference.
 | # | Requirement |
 |---|---|
 | H1 | **The assertion is read from its file path for every request, never held open, never cached, never used past its own expiry.** squawk decodes the token's unverified claims only to read `exp`, `aud` and `sub` for its own checks; the token endpoint verifies. **A token past `exp` is not sent**; squawk makes no check of its own on `iat`, the token's age being bounded by the realm's maximum assertion age at the endpoint. The trailing newline is trimmed. The kubelet replaces the token by swapping a symlink, so the path is opened afresh each time; the volume is never mounted by sub-path. |
-| H2 | **The documented request, exactly**: `grant_type=client_credentials`, `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`, `client_assertion=<the token>`, form-encoded POST to the realm's token endpoint. **No `client_id`, no client secret, no `Authorization` header.** |
+| H2 | **The documented request, exactly**: `grant_type=client_credentials`, `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`, `client_assertion=<the token>`, form-encoded POST to the realm's token endpoint. **No `client_id`, no client secret, no `Authorization` header.** If `golang.org/x/oauth2` is used, its parameters-style client authentication with an empty identifier and secret is required and its auto-detect style forbidden. |
 | H3 | **Before trading, squawk checks the token on disk is its own**: `aud` exactly the expected audience, `sub` exactly the expected subject, both platform-set (3.3). On failure: not sent; the attempt's line names only the class (`audience_mismatch`, `subject_mismatch`), never the values compared. |
 | H4 | **TLS to the token endpoint always verified** against the mounted bundle, the issuing chain of the endpoint's certificate alone, never a system-wide bundle. **No option to skip verification**, behind no flag, variable or build tag. HTTPS only; a plain-HTTP endpoint is refused at start (`config_refused`, `token_endpoint`). |
 | H5 | **The access token is written to the token volume, mode 0600, in one step**: a temporary file in the same directory with the mode set before content, whatever the directory's group or inherited bits, renamed over the target. |
@@ -160,14 +160,16 @@ workload's owner**, in configuration the platform owns; the workload's owner set
 environment or arguments (an environment variable or flag overrides the file's log level):
 
 1. **Login**: JWT auto-auth only, reading the token volume, with the workload's role from the identity
-   record; no fallback login. The setting that deletes the JWT after reading is **set false
+   record; no fallback login. For a tenant's pod, the login mount is a JWT mount inside the tenant's own
+   store namespace that trusts the tenant's own realm, its role binding the workload's client as the
+   authorized party. The setting that deletes the JWT after reading is **set false
    explicitly**, never left to its default, which would delete squawk's token file on every read; the
    switch that re-authenticates on new credentials is never set.
 2. **No listener and no API proxy.**
 3. **No token sink and no cache of either kind.**
 4. **Templates generated by the platform** from a declarative list (store path, key, file name), never
-   free-form template text; **templates place values only, never compute on them** (no parsing,
-   arithmetic or plugin on a secret value); no template runs a command.
+   template text the workload's owner wrote; **templates place values only, never compute on them** (no
+   parsing, arithmetic, `explode`, `plugin` or `parseJSON` on a secret value); no template runs a command.
 5. **Rendered files** as 3.5, the sentinel last.
 6. **TLS to the store always verified** against **the store's CA chain alone**, set by the platform
    from a source only the platform writes and mounted in the agent's container only, never a
@@ -217,14 +219,15 @@ containers after.
   above, or by sub-path; shares the process namespace; runs a workload container as `U`; fails any of
   3.3's checks; changes the agent's log level or format, or sets its environment or arguments; alters
   the store's CA chain for the agent or mounts it in another container; or references an unpinned
-  image. Every rule matches squawk by its exact name, never a prefix or pattern.
+  image. Every rule matches squawk by its exact name, never a prefix or pattern. The policy is scoped to
+  tenant workloads, never the platform's own bootstrap components.
 
 ### 3.10 Enrollment
 
 - **No workload trades while the projected token crosses any plain-HTTP leg** on its way to the token
   endpoint. A projected token can be replayed at the endpoint until it expires, so a cleartext leg
   exposes it. squawk cannot see a leg behind the endpoint it verifies, so this is the platform's
-  enrollment gate.
+  enrollment gate; each value of the endpoint is checked against it before any workload trades through it.
 - Where a realm administrator holds a right that can mint workload identities (changing the identity
   provider's keys or a client's federated subject), that administrator can impersonate the realm's
   workloads; the platform decides whether to remove such rights before enrolling workloads.
@@ -242,9 +245,10 @@ around the log guard and must fail the same assertion.
 4. Local checks (wrong `aud`, wrong `sub`, past `exp`): never sent, the class named; **a token with an
    old `iat` but a future `exp` is sent** (H1 checks no `iat`).
 5. Success: mode 0600 even under a group-owned setgid directory, written atomically, next trade by
-   H6's rule (never later than `expires_in` less the margin or 5 minutes less the request bound (the
-   token-file read and the request together) and the reserved room, counted from the success's
-   attempt start), with the expected result for each lifetime:
+   H6's rule (between 0.5 and 0.7 of `expires_in`, never later than `expires_in` less the margin or 5
+   minutes less the request bound (the token-file read and the request together) and the reserved room,
+   counted from the success's attempt start, never sooner than 10 s, the floor prevailing if they meet),
+   with the expected result for each lifetime:
    **30 s**: `M` 30 s, so `E` − `M` is 0 s, below the 10 s floor, and the next trade is exactly 10 s
    after the success (the floor governs); **300 s**: `M` 60 s, the band 150 s to 210 s lies inside
    `E` − `M` (240 s) and the ceiling (260 s with squawk's 30 s request bound and 10 s of room), so the
@@ -287,13 +291,68 @@ around the log guard and must fail the same assertion.
    `go.mod`; dependencies minimal, pinned, and each one's license and advisories recorded before it is
    added.
 2. **The image**: scratch (or distroless), running as `U`, read-only root, no shell; multi-architecture;
-   signed, with the signing trust named before the first release; SBOM and build provenance with each
-   image; consumed by digest, never a floating tag.
-3. **CI holds no credential and never reaches a real token endpoint or store**; its tests are section 4.
+   SBOM and build provenance with each image; **consumed by digest, never a floating tag**.
+   - **Each release image's build record is signed, as a GitHub artifact attestation** of the image's build
+     provenance, naming the workflow, the repository, the commit and the triggering event. The release
+     workflow makes one for each image digest it publishes, its subject the image's fully qualified name
+     without a tag and its `sha256` digest, and attests the image's SBOM with it, from a JSON SBOM.
+   - **Verifying a release** means checking that record for the pinned digest against this repository, the
+     release workflow's path and the reviewed commit, all three, and the SBOM's attestation for the same
+     digest. A check that reads only the repository does not meet this requirement.
+   - An attestation says where and how an image was built, not that it is secure: item 4's reviews stand.
+3. **CI holds no credential of any deployment and never reaches a real token endpoint or store**; its
+   tests are section 4. **The workflows are locked down for a public repository**:
+   - The only credentials any workflow uses are the ones GitHub creates for each job: the `GITHUB_TOKEN`
+     and, in the release job only, the identity GitHub issues to the job under the `id-token` permission,
+     which signing the build record needs. No workflow holds a stored secret.
+   - Every workflow's default permissions are read-only: the repository's workflow permissions setting is
+     the restricted one, and each workflow's `permissions` key grants no more than read at the workflow
+     level.
+   - The permissions to publish an image and write a build record (`packages`, `attestations` and
+     `id-token` at write) are granted only to the release job, by its own `permissions` key. The release
+     job runs only from a tag or a push to the default branch, never from a pull request.
+   - Pull requests run CI only through the `pull_request` event. No workflow uses the privileged triggers
+     `pull_request_target` or `workflow_run`, so an outsider's pull request runs no workflow that can
+     publish or that holds more than read permissions.
+   - A first-time outside contributor's workflow runs wait for a maintainer's approval, or, stricter,
+     every outside contributor's do. A maintainer approving a run reads its changes to
+     `.github/workflows/` first.
 4. **Every change to token handling is reviewed** by an independent reviewer before it merges, and
    each release is reviewed before any pod uses it.
+5. **The registry**: release images are published to GitHub's container registry (`ghcr.io`) as a public
+   package, pulled without a credential and always by digest
+   (`ghcr.io/<namespace>/<image>@sha256:<digest>`). The first pull of an image on a machine that does not
+   yet hold it needs the registry to be reachable from that machine; a pod on a machine that already holds
+   the pinned digest does not.
+6. **The license**: Apache License 2.0; copyright holder Lagrange Point, Inc. See `LICENSE` and `NOTICE`.
 
 ## 6. Versioning
 
 **1.1.** Every change to section 3 raises the contract version, and the platform's admission policies
 are updated in the same change set. squawk reports the contract version it implements (H15).
+
+## 7. The operating note
+
+An operating note for an operator outside the pod, written with the build, states: what each failure class
+means and what to check first (the platform-set values, the authorization server's health, the network path
+to it, the agent's sentinel); what never to do (mount a token elsewhere, skip TLS verification, copy a token
+out); and what healthy looks like (trade cadence, `last_success`, versions, render cadence). It says that a
+stale pod stays ready, and that an alert on a long gap without a successful trade, not readiness, is where
+staleness shows.
+
+## 8. What 1.1 asks of squawk's code
+
+Each row is a change 1.1 makes to what code written to contract 1.0 must do.
+
+| # | Change | Requirement | Proven by |
+|---|---|---|---|
+| C1 | Drop the local `iat` age check; decode only `exp`, `aud`, `sub` | H1 | section 4 test 4 |
+| C2 | Cap the interval between any two attempts at 5 minutes, jitter included, in back-off and in steady re-trading, on H6's condition | H6, H7 | section 4 test 8 |
+| C3 | Startup passes on a current token or a recorded `last_success`; readiness never falls on a trade or local-check failure once startup has passed | H8, 3.8 | section 4 test 10 |
+| C4 | Keep `last_success` in squawk's own volume, read at start | 3.6, H9 | section 4 test 16 |
+| C5 | The line's five kinds and their fields, names exactly as H9, closed lists, `last_success` on `attempt`, `token_removed`, `stop` and `start` | H9 | section 4 tests 6, 9, 12, 15 |
+| C6 | `config_refused` with `config_item` from the closed list, then exit | H9, 3.3 | section 4 tests 7, 15 |
+| C7 | `failure_class` from the closed list, local-check classes included | H3, H9 | section 4 tests 4, 15 |
+| C8 | Probes write nothing to the log; probe output a fixed code only | H8, H9 | section 4 tests 10, 17 |
+| C9 | `squawk_version` and `contract_version` (`1.1`) in every line | H9, H15 | section 4 test 14 |
+| C10 | No readiness signal of loss; loss shown by the line | H14 | section 4 tests 9, 10 |
