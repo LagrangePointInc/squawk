@@ -122,3 +122,7 @@ reads `/proc`, IPv6 tables included, and fails closed on a table it cannot read,
 kernel with IPv6); one needs a non-root user. Elsewhere they skip, and CI runs them on Linux
 x86_64 and arm64 as a non-root user, failing on any skipped test. CI builds
 the image and runs its version command; it publishes nothing.
+
+## License
+
+squawk is licensed under the Apache License, Version 2.0; see `LICENSE` and `NOTICE`.
