@@ -1,0 +1,84 @@
+# Operating squawk
+
+For someone operating squawk from outside the pod: what healthy looks like, what each failure
+means and what to check first, and what never to do. The requirements and the contract with the
+pod around squawk are in [CONTRACT.md](CONTRACT.md); the configuration, timings and probes are in
+the [README](README.md). Everything below is read from squawk's log line (one JSON object per
+line on standard output) and from the pod's state; squawk opens no socket and has nothing else to
+ask.
+
+## A stale pod stays ready
+
+Read this first. Once a pod has started, **its readiness never falls because squawk cannot
+trade**: not on a failed trade, a failed local check, a failed write, or the access token's removal
+at its expiry. The workload keeps running on the secrets the agent already rendered, and the pod
+stays ready. This is deliberate (CONTRACT.md H8, H14, 3.8): an outage of the authorization server
+must not take every workload out of service.
+
+So **readiness is not where staleness shows. Alert on a long gap without a successful trade**:
+`last_success` (a number, the Unix time in seconds of the pod's most recent successful trade, in
+every line) not advancing, and `attempt` lines with `"outcome":"failure"` in a row. A gap longer
+than the access token's lifetime means the token on disk has expired and been removed (a
+`token_removed` line), and the agent can no longer log in to the store again until squawk trades.
+Alert on `token_removed` too.
+
+## What healthy looks like
+
+- **Trade cadence.** One `attempt` line with `"outcome":"success"` per trade, the next trade
+  between 0.5 and 0.7 of the returned `expires_in` after the last one, and never more than 5 minutes
+  apart (README, Timings). `next_attempt` in each line says when the next one is due; `retry_count`
+  is `0`.
+- **`last_success`** advancing with each success, never `0` after the pod's first success. It is the
+  pod's, not the container's: a restarted squawk container's `start` line carries the pod's earlier
+  success.
+- **Versions.** Every line carries `squawk_version` and `contract_version`; they should be the ones
+  the platform pinned, and the image should run by digest, never by a tag.
+- **Render cadence.** The store's agent beside squawk logs in with the access token and renders the
+  workload's secrets, its sentinel file last; its own log shows each render. A healthy pod shows
+  squawk's successes and the agent's renders both continuing.
+- **Probes.** squawk's startup, readiness and liveness probes pass. Liveness reads only squawk's own
+  loop (it ticked within 60 s), never the endpoint, so a failing liveness probe means squawk's loop
+  itself is stuck.
+
+## Failure classes
+
+An `attempt` line with `"outcome":"failure"` carries one `failure_class` from this closed list. It
+never carries the values compared, the endpoint's text, an address or an error message: the class,
+`http_status` and `oauth_error` are all there is, by design. What to check first, in order:
+
+| Class | What it means | Check first |
+|---|---|---|
+| `no_token_file` | The projected service-account token is not at its path. Nothing was sent. | The pod's projected token volume: present, mounted whole (never by sub-path) in squawk's container, at the path `SQUAWK_ASSERTION_PATH` names. |
+| `token_unreadable` | The file is there but could not be read or is not a token squawk can read: empty, too large, not a JWT, or no `exp`. Nothing was sent. | The file's ownership and mode against squawk's user; that the volume holds the projected service-account token and nothing else. |
+| `token_expired` | The projected token on disk is past its `exp`. Nothing was sent. | The kubelet's rotation of projected tokens on that node (the kubelet's health), the volume's `expirationSeconds`, and the node's clock. |
+| `audience_mismatch` | The projected token's `aud` is not exactly `SQUAWK_EXPECTED_AUDIENCE`. Nothing was sent. | The platform-set values: the audience the projected volume requests against the expected audience; one of them is wrong. |
+| `subject_mismatch` | The projected token's `sub` is not exactly `SQUAWK_EXPECTED_SUBJECT`. Nothing was sent. | The platform-set values: the pod's service account and namespace against the expected subject. |
+| `dns` | The token endpoint's host name did not resolve. | The host in `SQUAWK_TOKEN_ENDPOINT`; the cluster's DNS; the pod's network policy allowing DNS. |
+| `connect` | No connection to the token endpoint: refused, unreachable, reset, or another transport failure. | The network path to the authorization server: the pod's egress policy, any ingress or proxy in front of the server, and the server's health. |
+| `timeout` | No complete answer within the bound on one attempt (30 s for reading the projected token and the request together). | The authorization server's health and latency, then the network path to it. |
+| `tls` | TLS to the token endpoint failed, most often certificate verification. squawk never skips verification. | `SQUAWK_CA_BUNDLE`: that it holds the issuing chain of the endpoint's current certificate (after a certificate or CA rotation it may not); that the URL's host name is one the certificate names; anything intercepting TLS on the path. |
+| `http_error` | The endpoint answered with a status other than 200; `http_status` and `oauth_error` say how. | `oauth_error`: `invalid_client` or `unauthorized_client` point at the authorization server's client and its trust of the cluster's token issuer; `invalid_grant` at the projected token (its issuer, audience or age); `server_error` or `temporarily_unavailable`, or a 5xx with `other`, at the server's health; a 4xx with `other` at a proxy answering in its place. |
+| `bad_response` | A 200 answer squawk could not use: not JSON, no access token, an `expires_in` that is missing or out of range, or a token whose lifetime, counted from the attempt's start, was over when the answer arrived. An answer cut off by the attempt's bound after its status arrived also shows here. | That the URL is the token endpoint itself and not a page in front of it; the lifetime the server gives access tokens against how long its answers take; then, as for `timeout`, the server's latency. |
+| `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. The token on disk and the record stay as they were. | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
+
+Two lines that are not `attempt` lines also need an operator:
+
+- **`config_refused`** at start, with `config_item` naming one of `token_endpoint`, `ca_bundle`,
+  `expected_audience` or `expected_subject`: a platform-set value is missing or malformed, and squawk
+  exits with status 2. Fix that value; the line never shows it.
+- **`token_removed`**: an outage outlasted the access token, and squawk removed it at its expiry. The
+  agent cannot log in again until a trade succeeds. See "A stale pod stays ready" above.
+
+## What never to do
+
+- **Never mount a token anywhere else**: not the projected token in another container, not by
+  sub-path (squawk reads it afresh each time because the kubelet swaps it), and not squawk's token
+  volume in any container but squawk's and the agent's.
+- **Never skip TLS verification**, and never replace `SQUAWK_CA_BUNDLE` with a system-wide bundle.
+  squawk has no option to skip it; do not put a proxy in front that does.
+- **Never copy a token out of the pod**, for debugging or otherwise: not with `exec`, not by a copy,
+  not into a ticket. The log line was made so that diagnosis needs none of it.
+- **Never edit squawk's own volume** (`state.json`) or delete its files to clear an alert: it holds
+  the pod's `last_success` and the recorded expiry of the token on disk.
+- **Never add a listener, a proxy or a debug mode**: squawk has none, and the pod shares one network
+  namespace with the workload.
