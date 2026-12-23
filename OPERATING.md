@@ -17,10 +17,20 @@ must not take every workload out of service.
 
 So **readiness is not where staleness shows. Alert on a long gap without a successful trade**:
 `last_success` (a number, the Unix time in seconds of the pod's most recent successful trade, in
-every line) not advancing, and `attempt` lines with `"outcome":"failure"` in a row. A gap longer
-than the access token's lifetime means the token on disk has expired and been removed (a
-`token_removed` line), and the agent can no longer log in to the store again until squawk trades.
-Alert on `token_removed` too.
+every line) not advancing, and `attempt` lines with `"outcome":"failure"` in a row.
+
+**Alert on `token_removed` too, and read the token's removal from that line, never from the
+gap's length.** squawk removes the access token on disk at the expiry it recorded for that token,
+at the loop's next tick, and then writes the `token_removed` line (README, Timings). The recorded
+expiry is the one squawk's own volume holds: it is never later than the token's own expiry, and it
+can be earlier, when a failed write left an earlier token's expiry recorded, so the removal can
+come sooner than that token's lifetime. No line names that expiry, and the token on disk may not
+be the one the last `"outcome":"success"` line describes (a trade logged `write_failed` can still
+have written its token), so neither a gap longer than an `expires_in` once seen nor a shorter one
+says whether the token is still there. Until a `token_removed` line, the last token squawk wrote
+may still be on disk; after it, there is none, and the agent cannot log in to the store again until
+a trade succeeds. One removal writes no line: when squawk's container starts, a token file whose
+expiry its own volume does not record is removed at once.
 
 ## What healthy looks like
 
@@ -59,15 +69,15 @@ never carries the values compared, the endpoint's text, an address or an error m
 | `tls` | TLS to the token endpoint failed, most often certificate verification. squawk never skips verification. | `SQUAWK_CA_BUNDLE`: that it holds the issuing chain of the endpoint's current certificate (after a certificate or CA rotation it may not); that the URL's host name is one the certificate names; anything intercepting TLS on the path. |
 | `http_error` | The endpoint answered with a status other than 200; `http_status` and `oauth_error` say how. | `oauth_error`: `invalid_client` or `unauthorized_client` point at the authorization server's client and its trust of the cluster's token issuer; `invalid_grant` at the projected token (its issuer, audience or age); `server_error` or `temporarily_unavailable`, or a 5xx with `other`, at the server's health; a 4xx with `other` at a proxy answering in its place. |
 | `bad_response` | A 200 answer squawk could not use: not JSON, no access token, an `expires_in` that is missing or out of range, or a token whose lifetime, counted from the attempt's start, was over when the answer arrived. An answer cut off by the attempt's bound after its status arrived also shows here. | That the URL is the token endpoint itself and not a page in front of it; the lifetime the server gives access tokens against how long its answers take; then, as for `timeout`, the server's latency. |
-| `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. The token on disk and the record stay as they were. | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
+| `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. When the token could not be written, the token on disk is the earlier one, if any; when only the record failed, it is the new one, and the success is not counted. Either way squawk removes it no later than its own expiry (README, Timings). | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
 
 Two lines that are not `attempt` lines also need an operator:
 
 - **`config_refused`** at start, with `config_item` naming one of `token_endpoint`, `ca_bundle`,
   `expected_audience` or `expected_subject`: a platform-set value is missing or malformed, and squawk
   exits with status 2. Fix that value; the line never shows it.
-- **`token_removed`**: an outage outlasted the access token, and squawk removed it at its expiry. The
-  agent cannot log in again until a trade succeeds. See "A stale pod stays ready" above.
+- **`token_removed`**: an outage outlasted the access token, and squawk removed it at its recorded
+  expiry. The agent cannot log in again until a trade succeeds. See "A stale pod stays ready" above.
 
 ## What never to do
 
