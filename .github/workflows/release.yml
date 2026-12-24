@@ -4,8 +4,8 @@
 # ghcr.io/lagrangepointinc/squawk, signs its build record and its SBOM (GitHub
 # artifact attestations), proves what it published, and gives the image its
 # version tag last of all. Until that last step the image is reachable only by
-# digest, so a version tag in the registry always names an image that was
-# signed and proven by this workflow.
+# digest, so a version tag this workflow writes always names an image that it
+# signed and proved.
 #
 # Permissions: contents read for the whole workflow; packages read where a job
 # reads the registry; packages, attestations and id-token at write in the
@@ -21,10 +21,19 @@
 #   version names them. A re-run builds, pushes and signs afresh (the digests
 #   can differ) and goes on; what the failed run left stays untagged.
 # - In publish, at or after "Version tag": the version is published. A re-run
-#   refuses at "Refuse a version already published" and changes nothing. No
-#   run of this workflow replaces an image already published under a version:
-#   that check runs in check, again in publish before the first push, and
-#   again just before the tag is written.
+#   refuses at "Refuse a version already published" and changes nothing.
+#
+# What is promised, and what is not. No run of this workflow replaces an image
+# that this workflow published under a version: the version's absence is
+# checked in check, again in publish before the first push, and again just
+# before the tag is written, and two runs never overlap (the concurrency group
+# "release"). The registry itself cannot refuse a write: it has no write that
+# succeeds only while a tag is absent. So between that last check and the tag,
+# anyone else who may write the package could write the same version, and this
+# run's tag would then replace their image; and nothing here stops them from
+# replacing a released image later. What closes that: after the first release
+# has made the package, write access to it is limited to this workflow alone, a
+# change of its own, not made by this file. Pin an image by digest.
 name: release
 
 on:
@@ -151,7 +160,7 @@ jobs:
         run: |
           # The registry answers the version's tag: 404 with manifest or name
           # unknown is "not published"; 200 is "published"; anything else
-          # refuses, so a doubt never lets a version be written twice.
+          # refuses, so a doubt never lets this workflow write a version twice.
           code="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -H @"$RUNNER_TEMP/reg-auth" \
             -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
             "$REG_API/manifests/$VERSION")"
@@ -280,7 +289,7 @@ jobs:
         run: |
           # The registry answers the version's tag: 404 with manifest or name
           # unknown is "not published"; 200 is "published"; anything else
-          # refuses, so a doubt never lets a version be written twice.
+          # refuses, so a doubt never lets this workflow write a version twice.
           code="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -H @"$RUNNER_TEMP/reg-auth" \
             -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
             "$REG_API/manifests/$VERSION")"
@@ -415,7 +424,7 @@ jobs:
         run: |
           # The registry answers the version's tag: 404 with manifest or name
           # unknown is "not published"; 200 is "published"; anything else
-          # refuses, so a doubt never lets a version be written twice.
+          # refuses, so a doubt never lets this workflow write a version twice.
           code="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -H @"$RUNNER_TEMP/reg-auth" \
             -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
             "$REG_API/manifests/$VERSION")"

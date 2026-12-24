@@ -140,9 +140,18 @@ publishes one image for `linux/amd64` and `linux/arm64` under one digest as
 `ghcr.io/lagrangepointinc/squawk`, signs the image's build record and its SBOM (SPDX) as GitHub
 artifact attestations (stored on GitHub and beside the image in the registry), reads the image back
 by digest and runs it on both architectures, checks both signed records, and only then tags the
-image with its version. There is no `latest` or other moving tag, and no run replaces an image
-already published under a version. The run's summary gives the image's digest, each architecture's
-digest, the commit and the tag; the SBOM is kept with the run.
+image with its version. There is no `latest` or other moving tag. The run's summary gives the
+image's digest, each architecture's digest, the commit and the tag; the SBOM is kept with the run.
+
+What is promised, and what is not: no run of the release workflow replaces an image that the
+workflow itself published under a version. It checks that the version is absent before it
+publishes and again just before it writes the tag, and two of its runs never overlap. The registry
+itself cannot refuse a write, so this does not hold against anyone else who may write the package:
+between the workflow's last check and its tag, such a writer could write the same version, which the
+tag would then replace, and nothing in the workflow stops such a writer from replacing a released
+image later. That is closed by a later change: once the first release has made the package, write
+access to it is limited to the release workflow alone. Until then, and after it too, pin the image
+by digest and verify it as below; a version tag alone is not proof of what was released.
 
 ### Verifying a release
 
