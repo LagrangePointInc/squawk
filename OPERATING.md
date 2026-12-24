@@ -10,8 +10,8 @@ ask.
 ## A stale pod stays ready
 
 Read this first. Once a pod has started, **its readiness never falls because squawk cannot
-trade**: not on a failed trade, a failed local check, a failed write, or the access token's removal
-at its expiry. The workload keeps running on the secrets the agent already rendered, and the pod
+trade**: not on a failed trade, a failed local check, a failed write, or the access token's
+removal. The workload keeps running on the secrets the agent already rendered, and the pod
 stays ready. This is deliberate (CONTRACT.md H8, H14, 3.8): an outage of the authorization server
 must not take every workload out of service.
 
@@ -20,23 +20,30 @@ So **readiness is not where staleness shows. Alert on a long gap without a succe
 every line) not advancing, and `attempt` lines with `"outcome":"failure"` in a row.
 
 **Alert on `token_removed` too, and read the token's removal from that line, never from the
-gap's length.** squawk removes the access token on disk at the expiry it recorded for that token,
-at the loop's next tick, and then writes the `token_removed` line (README, Timings). The recorded
-expiry is the one squawk's own volume holds: it is never later than the token's own expiry, and it
-can be earlier, when a failed write left an earlier token's expiry recorded, so the removal can
-come sooner than that token's lifetime. No line names that expiry, and the token on disk may not
-be the one the last `"outcome":"success"` line describes (a trade logged `write_failed` can still
-have written its token), so neither a gap longer than an `expires_in` once seen nor a shorter one
-says whether the token is still there. Until a `token_removed` line, the last token squawk wrote
-may still be on disk; after it, there is none, and the agent cannot log in to the store again until
-a trade succeeds. One removal writes no line: when squawk's container starts, a token file whose
-expiry its own volume does not record is removed at once.
+gap's length.** squawk removes the access token on disk once the expiry it goes by has passed,
+and then writes the `token_removed` line. A running squawk goes by the expiry it holds in memory;
+after its container restarts, it goes by the one its own volume holds, which can be an earlier one
+when a write to that volume had failed. That expiry is never later than the token's own, and can be
+earlier, so the removal can come sooner than the token's lifetime. squawk tries the removal at the
+first tick of its loop at or after that expiry, and again at each later tick while the removal
+fails, so the removal, and its line, can also come later than the expiry. No line names that
+expiry, and the token on disk may not be the one the last `"outcome":"success"` line describes (an
+attempt logged `write_failed` can still have written its token), so neither a gap longer than an
+`expires_in` once seen nor a shorter one says whether the token is still there. Until a
+`token_removed` line, the last token squawk wrote may still be on disk. The line proves that the
+file was gone at that moment, and no more: a later attempt can write a new token and still log
+`write_failed`, when only the record of its success failed, so a token can be on disk again before
+any `"outcome":"success"` line. One removal writes no line: when squawk's container starts, it tries
+once to remove a token file whose expiry its own volume does not record.
 
 ## What healthy looks like
 
 - **Trade cadence.** One `attempt` line with `"outcome":"success"` per trade, the next trade
-  between 0.5 and 0.7 of the returned `expires_in` after the last one, and never more than 5 minutes
-  apart (README, Timings). `next_attempt` in each line says when the next one is due; `retry_count`
+  between 0.5 and 0.7 of the returned `expires_in` after the last one's start, but no later than
+  `expires_in` less the margin (the larger of 30 s and a fifth of `expires_in`), no later than 260 s,
+  and no sooner than 10 s, the 10 s floor prevailing (README, Timings: an `expires_in` of 300 s gives
+  150 s to 210 s, one of 600 s gives 260 s, one of 30 s gives 10 s). Attempts are never more than
+  5 minutes apart. `next_attempt` in each line says when the next one is due; `retry_count`
   is `0`.
 - **`last_success`** advancing with each success, never `0` after the pod's first success. It is the
   pod's, not the container's: a restarted squawk container's `start` line carries the pod's earlier
@@ -69,15 +76,17 @@ never carries the values compared, the endpoint's text, an address or an error m
 | `tls` | TLS to the token endpoint failed, most often certificate verification. squawk never skips verification. | `SQUAWK_CA_BUNDLE`: that it holds the issuing chain of the endpoint's current certificate (after a certificate or CA rotation it may not); that the URL's host name is one the certificate names; anything intercepting TLS on the path. |
 | `http_error` | The endpoint answered with a status other than 200; `http_status` and `oauth_error` say how. | `oauth_error`: `invalid_client` or `unauthorized_client` point at the authorization server's client and its trust of the cluster's token issuer; `invalid_grant` at the projected token (its issuer, audience or age); `server_error` or `temporarily_unavailable`, or a 5xx with `other`, at the server's health; a 4xx with `other` at a proxy answering in its place. |
 | `bad_response` | A 200 answer squawk could not use: not JSON, no access token, an `expires_in` that is missing or out of range, or a token whose lifetime, counted from the attempt's start, was over when the answer arrived. An answer cut off by the attempt's bound after its status arrived also shows here. | That the URL is the token endpoint itself and not a page in front of it; the lifetime the server gives access tokens against how long its answers take; then, as for `timeout`, the server's latency. |
-| `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. When the token could not be written, the token on disk is the earlier one, if any; when only the record failed, it is the new one, and the success is not counted. Either way squawk removes it no later than its own expiry (README, Timings). | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
+| `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. When the token could not be written, the token on disk is the earlier one, if any; when only the record failed, it is the new one, and the success is not counted. Either way squawk removes it once the expiry it goes by has passed, which can be earlier than the token's own, and the removal can come later than that expiry (see "A stale pod stays ready"). | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
 
 Two lines that are not `attempt` lines also need an operator:
 
 - **`config_refused`** at start, with `config_item` naming one of `token_endpoint`, `ca_bundle`,
   `expected_audience` or `expected_subject`: a platform-set value is missing or malformed, and squawk
   exits with status 2. Fix that value; the line never shows it.
-- **`token_removed`**: an outage outlasted the access token, and squawk removed it at its recorded
-  expiry. The agent cannot log in again until a trade succeeds. See "A stale pod stays ready" above.
+- **`token_removed`**: squawk removed the access token, at or after the expiry it went by, and the
+  file was gone at that moment. It does not by itself prove an outage as long as the token's
+  lifetime: that expiry can be earlier than the token's own. A later attempt can write a new token,
+  even one logged `write_failed`. See "A stale pod stays ready" above.
 
 ## What never to do
 

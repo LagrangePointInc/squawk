@@ -10,8 +10,10 @@ logs only fixed fields. The requirements and the contract with the pod around it
 [CONTRACT.md](CONTRACT.md) (contract version 1.1).
 
 **Status: before 1.0.** Releases are published only by the release workflow, as one container
-image for linux/amd64 and linux/arm64, each listed on the repository's Releases page; see
-[Releases](#releases) for how one is made and how to verify it. How to run it in production, what
+image for linux/amd64 and linux/arm64 in the GitHub Container Registry as
+`ghcr.io/lagrangepointinc/squawk`, its digest in the release run's summary; the workflow makes no
+release on the repository's Releases page. See [Releases](#releases) for how one is made and how
+to verify it. How to run it in production, what
 its failures mean and what never to do: [OPERATING.md](OPERATING.md).
 
 Changes come by pull request; see [CONTRIBUTING.md](CONTRIBUTING.md).
