@@ -83,7 +83,8 @@ The image has no shell; the probes run squawk's own binary as exec probes.
 
 A probe exits 0 when it passes, 1 when it fails, and writes nothing to the log. On failure
 its output is at most one failure class code (for example `audience_mismatch`) and a
-newline. An unknown command exits 2 with no output.
+newline. An unknown command exits 2 with no output. Any command exits 3 when squawk cannot take
+its output for itself at start (no null device), or when the reader of its output has gone.
 
 ## The log line
 
@@ -100,12 +101,25 @@ The log layer (`internal/logline`) cannot carry text: its fields are values of t
 only instances it declares itself, numbers and timestamps, and it has no method that takes a
 string, an error or bytes.
 
+It is also the process's only way out. squawk's first act (`logline.TakeOutput`) is to keep a private
+copy of standard output for the log layer and to point standard output and standard error at the null
+device, so what a library or the Go runtime writes by itself (HTTP/2 or DNS debug output turned on by
+`GODEBUG`, a complaint quoting an endpoint's bytes, a crash's trace) goes nowhere. A crash is therefore
+seen only by its exit status, 2, with no `stop` line; [OPERATING.md](OPERATING.md) says what to do then.
+**One exception, by time and cause: whatever the Go runtime and its libraries write to standard
+error before squawk's first statement.** No Go program can stop it from inside. What is known to
+cause it is the platform's to set on squawk's container, never the workload owner's: Go's own
+environment variables (`GODEBUG`, `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS`, `GOTRACEBACK`), or too little
+memory or too few threads for Go to start. By then squawk has read no file, no token and no address.
+The platform's validating policy refuses a pod that sets any of these variables on squawk's
+container.
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `cmd/squawk` | the binary's entry point and the process-level tests |
-| `internal/logline` | the only writer of output |
+| `internal/logline` | the only writer of output, and what closes every other way out |
 | `internal/squawk` | configuration, local checks, the trade, the atomic write, the loop, the probes, and the fake-endpoint suite |
 | `internal/testauth` | test-only helpers: a throwaway authority, test assertions, canaries and the output checks |
 | `Dockerfile` | `FROM scratch`, the binary, user `65532:65532` (the platform's securityContext sets the real UID shared with the secrets agent) |
