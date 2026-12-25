@@ -106,11 +106,13 @@ copy of standard output for the log layer and to point standard output and stand
 device, so what a library or the Go runtime writes by itself (HTTP/2 or DNS debug output turned on by
 `GODEBUG`, a complaint quoting an endpoint's bytes, a crash's trace) goes nowhere. A crash is therefore
 seen only by its exit status, 2, with no `stop` line; [OPERATING.md](OPERATING.md) says what to do then.
-What Go writes before the program's first statement cannot be stopped from inside it. With `GODEBUG` or
-`GOMEMLIMIT` set, that can be a trace (`inittrace`, `schedtrace`: package names, timings, counts), a
-message quoting a setting Go does not know, or, for one it refuses, a crash's trace. squawk has read
-nothing by then. This is the one exception CONTRACT.md H9 states, and the platform's policy refuses
-both settings on squawk's container.
+**One exception, by time and cause: whatever the Go runtime and its libraries write to standard
+error before squawk's first statement.** No Go program can stop it from inside. What is known to
+cause it is the platform's to set on squawk's container, never the workload owner's: Go's own
+environment variables (`GODEBUG`, `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS`, `GOTRACEBACK`), or too little
+memory or too few threads for Go to start. By then squawk has read no file, no token and no address.
+The platform's validating policy refuses a pod that sets any of these variables on squawk's
+container.
 
 ## Layout
 

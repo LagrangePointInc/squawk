@@ -102,12 +102,18 @@ What that costs you:
   and no `config_refused` line (a refused configuration also exits 2, and says so in its line). `SIGQUIT`
   ends squawk the same way, with no dump.
 - **Go's debug settings show nothing.** `GODEBUG` in squawk's container does not help you look inside it.
-  Do not set it, nor `GOMEMLIMIT`: before squawk begins, when it has read nothing, Go can still write
-  its own traces, a message quoting a setting it does not know, or, for one it refuses, a crash's
-  trace. After such a refusal the container ends with status 2 and no line at all. The platform's policy
-  refuses a pod that sets either one on squawk's container (CONTRACT.md H9).
+  Do not set it, nor any other of Go's own variables; one that Go refuses ends the container with
+  status 2 and no line at all.
 - **Exit status 3** means squawk could not take its output at start (the container has no `/dev/null`),
   or whatever read its output went away. squawk does not run without its log line.
+
+**One exception, by time and cause: whatever the Go runtime and its libraries write to standard
+error before squawk's first statement.** No Go program can stop it from inside. What is known to
+cause it is the platform's to set on squawk's container, never the workload owner's: Go's own
+environment variables (`GODEBUG`, `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS`, `GOTRACEBACK`), or too little
+memory or too few threads for Go to start. By then squawk has read no file, no token and no address.
+The platform's validating policy refuses a pod that sets any of these variables on squawk's
+container.
 
 To find the cause of a crash, reproduce it outside the pod, against a test endpoint with test tokens.
 
