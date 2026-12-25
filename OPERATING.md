@@ -104,7 +104,8 @@ What that costs you:
 - **Go's debug settings show nothing.** `GODEBUG` in squawk's container does not help you look inside it.
   Do not set it, nor `GOMEMLIMIT`: before squawk begins, when it has read nothing, Go can still write
   its own traces, a message quoting a setting it does not know, or, for one it refuses, a crash's
-  trace. After such a refusal the container ends with status 2 and no line at all.
+  trace. After such a refusal the container ends with status 2 and no line at all. The platform's policy
+  refuses a pod that sets either one on squawk's container (CONTRACT.md H9).
 - **Exit status 3** means squawk could not take its output at start (the container has no `/dev/null`),
   or whatever read its output went away. squawk does not run without its log line.
 

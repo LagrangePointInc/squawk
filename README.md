@@ -109,7 +109,8 @@ seen only by its exit status, 2, with no `stop` line; [OPERATING.md](OPERATING.m
 What Go writes before the program's first statement cannot be stopped from inside it. With `GODEBUG` or
 `GOMEMLIMIT` set, that can be a trace (`inittrace`, `schedtrace`: package names, timings, counts), a
 message quoting a setting Go does not know, or, for one it refuses, a crash's trace. squawk has read
-nothing by then.
+nothing by then. This is the one exception CONTRACT.md H9 states, and the platform's policy refuses
+both settings on squawk's container.
 
 ## Layout
 
