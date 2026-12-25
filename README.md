@@ -9,7 +9,12 @@ It holds no standing credential, never sees a secret value, opens no listening s
 logs only fixed fields. The requirements and the contract with the pod around it are in
 [CONTRACT.md](CONTRACT.md) (contract version 1.1).
 
-**Status: under construction; not released.** There is no published image or binary yet.
+**Status: before 1.0.** Releases are published only by the release workflow, as one container
+image for linux/amd64 and linux/arm64 in the GitHub Container Registry as
+`ghcr.io/lagrangepointinc/squawk`, its digest in the release run's summary; the workflow makes no
+release on the repository's Releases page. See [Releases](#releases) for how one is made and how
+to verify it. How to run it in production, what
+its failures mean and what never to do: [OPERATING.md](OPERATING.md).
 
 Changes come by pull request; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -104,6 +109,8 @@ string, an error or bytes.
 | `internal/squawk` | configuration, local checks, the trade, the atomic write, the loop, the probes, and the fake-endpoint suite |
 | `internal/testauth` | test-only helpers: a throwaway authority, test assertions, canaries and the output checks |
 | `Dockerfile` | `FROM scratch`, the binary, user `65532:65532` (the platform's securityContext sets the real UID shared with the secrets agent) |
+| `.github/workflows` | `ci.yml`, the tests and the image built and run on every change; `release.yml`, the release |
+| `OPERATING.md` | for operators: failure classes, what to check first, what never to do |
 
 ## Build and test
 
@@ -120,8 +127,54 @@ docker build -t squawk:local .
 A few tests need Linux (the setgid directory case and the listening-socket check, which
 reads `/proc`, IPv6 tables included, and fails closed on a table it cannot read, so it needs a
 kernel with IPv6); one needs a non-root user. Elsewhere they skip, and CI runs them on Linux
-x86_64 and arm64 as a non-root user, failing on any skipped test. CI builds
-the image and runs its version command; it publishes nothing.
+x86_64 and arm64 as a non-root user, failing on any skipped test. CI then builds the image for
+both architectures by the release workflow's own steps, pushing only to a throwaway registry inside
+the job, and runs each architecture's version command; it signs nothing and publishes nothing.
+
+## Releases
+
+A release is made by pushing a tag `vX.Y.Z` to a commit on `main` whose code reports version
+`X.Y.Z` (`squawk version`). The tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml),
+and nothing else does. Before publishing anything it refuses a tag of any other form, a tag that is
+not `v` followed by the code's version, a tagged commit that is not on `main`, and a version the
+registry already holds; it runs CI's tests on both architectures at the tagged commit. Then it
+publishes one image for `linux/amd64` and `linux/arm64` under one digest as
+`ghcr.io/lagrangepointinc/squawk`, signs the image's build record and its SBOM (SPDX) as GitHub
+artifact attestations (stored on GitHub and beside the image in the registry), reads the image back
+by digest and runs it on both architectures, checks both signed records, and only then tags the
+image with its version. There is no `latest` or other moving tag. The run's summary gives the
+image's digest, each architecture's digest, the commit and the tag; the SBOM is kept with the run.
+
+What is promised, and what is not: no run of the release workflow replaces an image that the
+workflow itself published under a version. It checks that the version is absent before it
+publishes and again just before it writes the tag, and two of its runs never overlap. The registry
+itself cannot refuse a write, so this does not hold against anyone else who may write the package:
+between the workflow's last check and its tag, such a writer could write the same version, which the
+tag would then replace, and nothing in the workflow stops such a writer from replacing a released
+image later. That is closed by a later change: once the first release has made the package, write
+access to it is limited to the release workflow alone. Until then, and after it too, pin the image
+by digest and verify it as below; a version tag alone is not proof of what was released.
+
+### Verifying a release
+
+Pull and pin the image by digest, never by tag. With the GitHub CLI, check the signed build record
+and then the SBOM's, each against the repository, the release workflow's path and the release's
+commit, all three (a check that reads only the repository is not enough):
+
+```
+IMAGE=ghcr.io/lagrangepointinc/squawk@sha256:<the release's digest>
+COMMIT=<the release's commit>
+gh attestation verify "oci://$IMAGE" --repo LagrangePointInc/squawk \
+  --signer-workflow LagrangePointInc/squawk/.github/workflows/release.yml \
+  --source-digest "$COMMIT"
+gh attestation verify "oci://$IMAGE" --repo LagrangePointInc/squawk \
+  --signer-workflow LagrangePointInc/squawk/.github/workflows/release.yml \
+  --source-digest "$COMMIT" --predicate-type https://spdx.dev/Document/v2.3
+```
+
+Add `--source-ref refs/tags/vX.Y.Z` to check the tag as well, and `--bundle-from-oci` to read the
+records stored in the registry instead of GitHub's. A signed record says where and how an image was
+built, not that it is secure.
 
 ## License
 

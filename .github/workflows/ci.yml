@@ -1,3 +1,12 @@
+# CI: on every pull request and every push to main. It tests on both
+# architectures, then builds the release's image by the release's own steps
+# (the same text as release.yml's publish job): both architectures' binaries
+# and images, the index by digest, the SBOM, the read-back by digest with each
+# architecture run (one natively, one under emulation), and the version tag.
+# It pushes only to a throwaway registry inside the job, and signs nothing:
+# it publishes nothing. The release's first run is new only in its push to
+# ghcr.io and its signing. The check named ci is the one the default branch
+# requires.
 name: ci
 
 on:
@@ -16,11 +25,28 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
     env:
       GOTOOLCHAIN: local
       GOPROXY: "off"
       GOFLAGS: -mod=mod
+      # The throwaway registry the image steps push to, in place of ghcr.io.
+      IMAGE: localhost:5000/squawk
+      REG_API: http://localhost:5000/v2/squawk
+      REG_AUTH_URL: ""
+      # Pinned by digest or checksum, each read from its own source; the same
+      # pins as release.yml, and the registry's for this job alone.
+      REGISTRY_IMAGE: registry:3.1.5@sha256:4462e9291b968e7103f505f94c7613450e6939a5e74809470b3984353f116e8e
+      BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      BINFMT_IMAGE: tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      GO_SHA256_AMD64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+      GO_SHA256_ARM64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+      SYFT_VERSION: 1.58.0
+      SYFT_SHA256_AMD64: 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8
+      SYFT_SHA256_ARM64: 3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2
     defaults:
       run:
         shell: bash
@@ -28,10 +54,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: 1.27.5
-          cache: false
+      - name: Go toolchain (go.mod's, by checksum)
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sum="$GO_SHA256_AMD64" ;;
+            aarch64) arch=arm64 sum="$GO_SHA256_ARM64" ;;
+            *) echo "no pinned toolchain for $(uname -m)"; exit 1 ;;
+          esac
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test "$want" = go1.27.5
+          curl -fsSL -o "$RUNNER_TEMP/go.tgz" "https://go.dev/dl/$want.linux-$arch.tar.gz"
+          echo "$sum  $RUNNER_TEMP/go.tgz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/go.tgz"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
       - name: Toolchain
         run: |
           go version && uname -m
@@ -43,24 +78,163 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -race -count=1 -v ./... 2>&1 | tee test.log
+        run: go test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: No test skipped on Linux
         run: |
-          if grep -n -- '--- SKIP' test.log; then exit 1; fi
-      - name: Static build
-        run: CGO_ENABLED=0 go build -trimpath -o dist/squawk ./cmd/squawk
-      - name: Statically linked
+          if grep -n -- '--- SKIP' "$RUNNER_TEMP/test.log"; then exit 1; fi
+      - name: The code's version
         run: |
-          file -b dist/squawk
-          case "$(file -b dist/squawk)" in *"statically linked"*) ;; *) echo "not static"; exit 1 ;; esac
-          test "$(readelf -lW dist/squawk | grep -c INTERP || true)" = 0
-      - name: Image build (not pushed)
-        run: docker build -t squawk:ci .
-      - name: Image runs its version command
-        run: |
-          out="$(docker run --rm --network none --read-only squawk:ci version)"
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/squawk-version" ./cmd/squawk
+          out="$("$RUNNER_TEMP/squawk-version" version)"
           echo "$out"
-          case "$out" in '{"squawk_version":"'*'","contract_version":"1.1"}') ;; *) exit 1 ;; esac
+          echo "VERSION=$(printf '%s' "$out" | jq -er '.squawk_version')" >> "$GITHUB_ENV"
+      - name: The release's registry read, against ghcr.io (reads only)
+        # Same-repository changes only: an outside contributor's token may
+        # not read the package. Prints what the release's check would see,
+        # and fails only on an answer the release would refuse as unknown.
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          umask 077
+          tok="$(printf 'user = "%s:%s"\n' "$ACTOR" "$GH_TOKEN" \
+            | curl -fsS -K - "https://ghcr.io/token?service=ghcr.io&scope=repository:lagrangepointinc/squawk:pull" | jq -er .token)"
+          code="$(printf 'Authorization: Bearer %s\n' "$tok" | curl -sS -o "$RUNNER_TEMP/ghcr-tag.json" -w '%{http_code}' -H @- \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/lagrangepointinc/squawk/manifests/$VERSION")"
+          unset tok
+          case "$code" in
+            404)
+              jq -c '[.errors[]?.code]' "$RUNNER_TEMP/ghcr-tag.json"
+              jq -e '[.errors[]?.code] | any(. == "MANIFEST_UNKNOWN" or . == "NAME_UNKNOWN")' "$RUNNER_TEMP/ghcr-tag.json" > /dev/null
+              echo "ghcr.io: $VERSION is not published" ;;
+            200) echo "ghcr.io: $VERSION is published" ;;
+            *) echo "ghcr.io answered $code, which the release would refuse"; exit 1 ;;
+          esac
+      - name: Emulation for the other architecture (by digest)
+        run: |
+          case "$(uname -m)" in x86_64) other=arm64 ;; aarch64) other=amd64 ;; *) exit 1 ;; esac
+          docker run --privileged --rm "$BINFMT_IMAGE" --install "$other"
+      - name: Throwaway registry (in this job only, by digest)
+        run: |
+          docker run -d --name registry -p 127.0.0.1:5000:5000 "$REGISTRY_IMAGE"
+          for _ in $(seq 1 30); do curl -fsS -o /dev/null http://localhost:5000/v2/ && break; sleep 1; done
+          curl -fsS -o /dev/null http://localhost:5000/v2/
+      - name: Image builder (BuildKit, by digest; plain HTTP to the throwaway registry only)
+        run: |
+          printf '[registry."localhost:5000"]\n  http = true\n' > "$RUNNER_TEMP/buildkitd.toml"
+          docker buildx create --name squawk --driver docker-container \
+            --driver-opt "image=$BUILDKIT_IMAGE" --driver-opt network=host \
+            --buildkitd-config "$RUNNER_TEMP/buildkitd.toml" --bootstrap
+      - name: Registry token (the job's own GITHUB_TOKEN)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REG_ACCESS: pull,push
+        run: |
+          # The registry's token for this job, kept in a file only this job
+          # reads. With no token address (a local registry) no header is sent.
+          umask 077
+          if [ -n "${REG_AUTH_URL:-}" ]; then
+            tok="$(printf 'user = "%s:%s"\n' "$ACTOR" "$GH_TOKEN" \
+              | curl -fsS -K - "$REG_AUTH_URL&scope=repository:$REG_REPO:$REG_ACCESS" | jq -er .token)"
+            printf 'Authorization: Bearer %s\n' "$tok" > "$RUNNER_TEMP/reg-auth"
+          else
+            printf 'X-No-Auth: 1\n' > "$RUNNER_TEMP/reg-auth"
+          fi
+      - name: Images, one for each architecture, pushed by digest
+        run: |
+          # The Dockerfile copies one binary, dist/squawk, into an empty image.
+          # Each architecture's binary is built in turn (the toolchain go.mod
+          # pins, no cgo, -trimpath, stamped with its commit), checked, and
+          # its image built from the Dockerfile and pushed by digest, untagged.
+          mkdir -p "$RUNNER_TEMP/bin"
+          for arch in amd64 arm64; do
+            rm -rf dist && mkdir dist
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -buildvcs=true -o dist/squawk ./cmd/squawk
+            file -b dist/squawk
+            case "$(file -b dist/squawk)" in *"statically linked"*) ;; *) echo "not static"; exit 1 ;; esac
+            test "$(readelf -lW dist/squawk | grep -c INTERP || true)" = 0
+            go version -m dist/squawk | tee "$RUNNER_TEMP/buildinfo-$arch.txt"
+            for want in "vcs.revision=$(git rev-parse HEAD)" vcs.modified=false CGO_ENABLED=0 -trimpath=true "GOARCH=$arch"; do
+              grep -Fqx "	build	$want" "$RUNNER_TEMP/buildinfo-$arch.txt" || { echo "the binary lacks $want"; exit 1; }
+            done
+            cp dist/squawk "$RUNNER_TEMP/bin/squawk-linux-$arch"
+            docker buildx build --builder squawk --platform "linux/$arch" --provenance=false --sbom=false \
+              --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,oci-mediatypes=true,push=true" \
+              --metadata-file "$RUNNER_TEMP/meta-$arch.json" .
+            jq -ce --arg a "$arch" '."containerimage.descriptor" | {mediaType, digest, size, platform: {architecture: $a, os: "linux"}}' \
+              "$RUNNER_TEMP/meta-$arch.json" > "$RUNNER_TEMP/desc-$arch.json"
+            cat "$RUNNER_TEMP/desc-$arch.json"
+          done
+      - name: Index, pushed by digest
+        id: index
+        run: |
+          jq -cn --slurpfile a "$RUNNER_TEMP/desc-amd64.json" --slurpfile b "$RUNNER_TEMP/desc-arm64.json" \
+            '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: [$a[0], $b[0]]}' \
+            | tr -d '\n' > "$RUNNER_TEMP/index.json"
+          index="sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d' ' -f1)"
+          curl -fsS -X PUT -H @"$RUNNER_TEMP/reg-auth" -H 'Content-Type: application/vnd.oci.image.index.v1+json' \
+            --data-binary @"$RUNNER_TEMP/index.json" -D "$RUNNER_TEMP/put.txt" -o /dev/null "$REG_API/manifests/$index"
+          grep -iqx "docker-content-digest: $index"$'\r' "$RUNNER_TEMP/put.txt" || { echo "the registry did not store $index"; exit 1; }
+          echo "index $index"
+          {
+            echo "index=$index"
+            echo "amd64=$(jq -r .digest "$RUNNER_TEMP/desc-amd64.json")"
+            echo "arm64=$(jq -r .digest "$RUNNER_TEMP/desc-arm64.json")"
+          } >> "$GITHUB_OUTPUT"
+      - name: SBOM (SPDX JSON, of the two binaries the images hold)
+        run: |
+          case "$(uname -m)" in x86_64) a=amd64 sum="$SYFT_SHA256_AMD64" ;; aarch64) a=arm64 sum="$SYFT_SHA256_ARM64" ;; *) exit 1 ;; esac
+          f="syft_${SYFT_VERSION}_linux_$a.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/anchore/syft/releases/download/v$SYFT_VERSION/$f"
+          echo "$sum  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft" && tar -C "$RUNNER_TEMP/syft" -xzf "$RUNNER_TEMP/$f" syft
+          SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft/syft" scan "dir:$RUNNER_TEMP/bin" \
+            --source-name "$IMAGE" --source-version "$VERSION" -o "spdx-json=$RUNNER_TEMP/squawk.spdx.json"
+          jq -e '.spdxVersion == "SPDX-2.3"' "$RUNNER_TEMP/squawk.spdx.json"
+          jq -r '.packages[] | [.name, .versionInfo] | @tsv' "$RUNNER_TEMP/squawk.spdx.json"
+      - name: Read back by digest, and run each architecture
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+          AMD64: ${{ steps.index.outputs.amd64 }}
+          ARM64: ${{ steps.index.outputs.arm64 }}
+        run: |
+          curl -fsS -H @"$RUNNER_TEMP/reg-auth" -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            -o "$RUNNER_TEMP/index-read.json" "$REG_API/manifests/$INDEX"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/index-read.json" | cut -d' ' -f1)" = "$INDEX"
+          jq -e --arg a "$AMD64" --arg b "$ARM64" '
+            .mediaType == "application/vnd.oci.image.index.v1+json"
+            and ([.manifests[] | [.platform.os, .platform.architecture, .digest]]
+                 == [["linux", "amd64", $a], ["linux", "arm64", $b]])' "$RUNNER_TEMP/index-read.json"
+          for arch in amd64 arm64; do
+            if [ "$arch" = amd64 ]; then digest="$AMD64"; else digest="$ARM64"; fi
+            ref="$IMAGE@$digest"
+            docker pull --quiet "$ref"
+            docker image inspect "$ref" | jq -e --arg a "$arch" '.[0] | .Os == "linux" and .Architecture == $a
+              and .Config.User == "65532:65532" and .Config.Entrypoint == ["/squawk"]
+              and (.RootFS.Layers | length) == 1'
+            out="$(docker run --rm --platform "linux/$arch" --network none --read-only "$ref" version)"
+            echo "$arch: $out"
+            test "$out" = "{\"squawk_version\":\"$VERSION\",\"contract_version\":\"1.1\"}"
+            if docker run --rm --platform "linux/$arch" --network none --entrypoint /bin/sh "$ref" -c true 2> /dev/null; then
+              echo "$arch: the image has a shell"; exit 1
+            fi
+          done
+      - name: Version tag
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+        run: |
+          # The same bytes, now under the version: the tag names the index
+          # signed and proven above. This is the release's last write.
+          curl -fsS -X PUT -H @"$RUNNER_TEMP/reg-auth" -H 'Content-Type: application/vnd.oci.image.index.v1+json' \
+            --data-binary @"$RUNNER_TEMP/index.json" -D "$RUNNER_TEMP/put.txt" -o /dev/null "$REG_API/manifests/$VERSION"
+          grep -iqx "docker-content-digest: $INDEX"$'\r' "$RUNNER_TEMP/put.txt"
+          curl -fsS -H @"$RUNNER_TEMP/reg-auth" -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            -o "$RUNNER_TEMP/tag-read.json" "$REG_API/manifests/$VERSION"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/tag-read.json" | cut -d' ' -f1)" = "$INDEX"
+          echo "$IMAGE:$VERSION is $INDEX"
 
   ci:
     needs: [test]

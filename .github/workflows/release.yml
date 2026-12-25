@@ -1,0 +1,472 @@
+# The release. A pushed tag vX.Y.Z starts it, and nothing else does. It checks
+# the tag, tests the tagged commit on both architectures, and only then
+# publishes one image for linux/amd64 and linux/arm64 under one digest as
+# ghcr.io/lagrangepointinc/squawk, signs its build record and its SBOM (GitHub
+# artifact attestations), proves what it published, and gives the image its
+# version tag last of all. Until that last step the image is reachable only by
+# digest, so a version tag this workflow writes always names an image that it
+# signed and proved.
+#
+# Permissions: contents read for the whole workflow; packages read where a job
+# reads the registry; packages, attestations and id-token at write in the
+# publish job alone. No stored secret: the only credential is the job's own
+# GITHUB_TOKEN (and, for signing, the identity GitHub issues to the job).
+#
+# What a re-run does after a failure, by where the run stopped:
+# - In check or test: nothing was published. A re-run checks and tests again.
+#   A fix to the code or to this file is a new commit and so a new version:
+#   a tag is never moved.
+# - In publish, before "Version tag": the registry may hold architecture images,
+#   an index, and signed records for that index, all by digest only. No
+#   version names them. A re-run builds, pushes and signs afresh (the digests
+#   can differ) and goes on; what the failed run left stays untagged.
+# - In publish, at or after "Version tag": the version is published. A re-run
+#   refuses at "Refuse a version already published" and changes nothing.
+#
+# What is promised, and what is not. No run of this workflow replaces an image
+# that this workflow published under a version: the version's absence is
+# checked in check, again in publish before the first push, and again just
+# before the tag is written, and two runs never overlap (the concurrency group
+# "release"). The registry itself cannot refuse a write: it has no write that
+# succeeds only while a tag is absent. So between that last check and the tag,
+# anyone else who may write the package could write the same version, and this
+# run's tag would then replace their image; and nothing here stops them from
+# replacing a released image later. What closes that: after the first release
+# has made the package, write access to it is limited to this workflow alone, a
+# change of its own, not made by this file. Pin an image by digest.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: local
+  GOPROXY: "off"
+  GOFLAGS: -mod=mod
+  IMAGE: ghcr.io/lagrangepointinc/squawk
+  REG_API: https://ghcr.io/v2/lagrangepointinc/squawk
+  REG_REPO: lagrangepointinc/squawk
+  REG_AUTH_URL: https://ghcr.io/token?service=ghcr.io
+  # Pinned by digest or checksum, each read from its own source.
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+  BINFMT_IMAGE: tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+  GO_SHA256_AMD64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+  GO_SHA256_ARM64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+  SYFT_VERSION: 1.58.0
+  SYFT_SHA256_AMD64: 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8
+  SYFT_SHA256_ARM64: 3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Go toolchain (go.mod's, by checksum)
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sum="$GO_SHA256_AMD64" ;;
+            aarch64) arch=arm64 sum="$GO_SHA256_ARM64" ;;
+            *) echo "no pinned toolchain for $(uname -m)"; exit 1 ;;
+          esac
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test "$want" = go1.27.5
+          curl -fsSL -o "$RUNNER_TEMP/go.tgz" "https://go.dev/dl/$want.linux-$arch.tar.gz"
+          echo "$sum  $RUNNER_TEMP/go.tgz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/go.tgz"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+      - name: Toolchain
+        run: |
+          go version && uname -m
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test -n "$want"
+          case "$(go version)" in "go version $want "*) ;; *) echo "not $want"; exit 1 ;; esac
+      - name: Refuse a tag that is not v and three numbers
+        env:
+          REF: ${{ github.ref }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          case "$REF" in refs/tags/*) ;; *) echo "refused: not a tag"; exit 1 ;; esac
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+            echo "refused: the tag is not v and three numbers"; exit 1
+          fi
+          echo "tag $TAG"
+      - name: Refuse a tag that is not v and the code's version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/squawk-version" ./cmd/squawk
+          out="$("$RUNNER_TEMP/squawk-version" version)"
+          echo "$out"
+          ver="$(printf '%s' "$out" | jq -er '.squawk_version')"
+          if [ "v$ver" != "$TAG" ]; then
+            echo "refused: the tag $TAG is not v followed by the code's version $ver"; exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Refuse a tagged commit not on main
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+          tagged="$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}")" || { echo "refused: no tag $TAG"; exit 1; }
+          if [ "$tagged" != "$SHA" ] || [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "refused: the tag, the checkout and the run disagree on the commit"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+            echo "refused: $SHA is not on main"; exit 1
+          fi
+          echo "$SHA is on main"
+      - name: Registry token (the job's own GITHUB_TOKEN)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REG_ACCESS: pull
+        run: |
+          # The registry's token for this job, kept in a file only this job
+          # reads. With no token address (a local registry) no header is sent.
+          umask 077
+          if [ -n "${REG_AUTH_URL:-}" ]; then
+            tok="$(printf 'user = "%s:%s"\n' "$ACTOR" "$GH_TOKEN" \
+              | curl -fsS -K - "$REG_AUTH_URL&scope=repository:$REG_REPO:$REG_ACCESS" | jq -er .token)"
+            printf 'Authorization: Bearer %s\n' "$tok" > "$RUNNER_TEMP/reg-auth"
+          else
+            printf 'X-No-Auth: 1\n' > "$RUNNER_TEMP/reg-auth"
+          fi
+      - name: Refuse a version already published
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The registry answers the version's tag: 404 with manifest or name
+          # unknown is "not published"; 200 is "published"; anything else
+          # refuses, so a doubt never lets this workflow write a version twice.
+          code="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -H @"$RUNNER_TEMP/reg-auth" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+            "$REG_API/manifests/$VERSION")"
+          case "$code" in
+            404)
+              if ! jq -e '[.errors[]?.code] | any(. == "MANIFEST_UNKNOWN" or . == "NAME_UNKNOWN")' "$RUNNER_TEMP/tag.json" > /dev/null; then
+                echo "refused: the registry answered 404 without saying the tag is unknown"; exit 1
+              fi
+              echo "$VERSION is not published" ;;
+            200) echo "refused: $VERSION is already published"; exit 1 ;;
+            *) echo "refused: the registry answered $code"; exit 1 ;;
+          esac
+
+  test:
+    needs: [check]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go toolchain (go.mod's, by checksum)
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sum="$GO_SHA256_AMD64" ;;
+            aarch64) arch=arm64 sum="$GO_SHA256_ARM64" ;;
+            *) echo "no pinned toolchain for $(uname -m)"; exit 1 ;;
+          esac
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test "$want" = go1.27.5
+          curl -fsSL -o "$RUNNER_TEMP/go.tgz" "https://go.dev/dl/$want.linux-$arch.tar.gz"
+          echo "$sum  $RUNNER_TEMP/go.tgz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/go.tgz"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+      - name: Toolchain
+        run: |
+          go version && uname -m
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test -n "$want"
+          case "$(go version)" in "go version $want "*) ;; *) echo "not $want"; exit 1 ;; esac
+      - name: Standard library only
+        run: test "$(go list -m all)" = "squawk"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: No test skipped on Linux
+        run: |
+          if grep -n -- '--- SKIP' "$RUNNER_TEMP/test.log"; then exit 1; fi
+
+  publish:
+    needs: [check, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      # The value is on its own line because some secret scanners read a
+      # name ending in "token" followed by a value as a credential.
+      id-token:
+        write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
+      ACTOR: ${{ github.actor }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go toolchain (go.mod's, by checksum)
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sum="$GO_SHA256_AMD64" ;;
+            aarch64) arch=arm64 sum="$GO_SHA256_ARM64" ;;
+            *) echo "no pinned toolchain for $(uname -m)"; exit 1 ;;
+          esac
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test "$want" = go1.27.5
+          curl -fsSL -o "$RUNNER_TEMP/go.tgz" "https://go.dev/dl/$want.linux-$arch.tar.gz"
+          echo "$sum  $RUNNER_TEMP/go.tgz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/go.tgz"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+      - name: Toolchain
+        run: |
+          go version && uname -m
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          test -n "$want"
+          case "$(go version)" in "go version $want "*) ;; *) echo "not $want"; exit 1 ;; esac
+      - name: The checkout is the tagged commit
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - name: Emulation for the other architecture (by digest)
+        run: |
+          case "$(uname -m)" in x86_64) other=arm64 ;; aarch64) other=amd64 ;; *) exit 1 ;; esac
+          docker run --privileged --rm "$BINFMT_IMAGE" --install "$other"
+      - name: Image builder (BuildKit, by digest)
+        run: |
+          docker buildx create --name squawk --driver docker-container \
+            --driver-opt "image=$BUILDKIT_IMAGE" --bootstrap
+      - name: Registry sign-in (the job's own token)
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Registry token (the job's own GITHUB_TOKEN)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REG_ACCESS: pull,push
+        run: |
+          # The registry's token for this job, kept in a file only this job
+          # reads. With no token address (a local registry) no header is sent.
+          umask 077
+          if [ -n "${REG_AUTH_URL:-}" ]; then
+            tok="$(printf 'user = "%s:%s"\n' "$ACTOR" "$GH_TOKEN" \
+              | curl -fsS -K - "$REG_AUTH_URL&scope=repository:$REG_REPO:$REG_ACCESS" | jq -er .token)"
+            printf 'Authorization: Bearer %s\n' "$tok" > "$RUNNER_TEMP/reg-auth"
+          else
+            printf 'X-No-Auth: 1\n' > "$RUNNER_TEMP/reg-auth"
+          fi
+      - name: Refuse a version already published
+        run: |
+          # The registry answers the version's tag: 404 with manifest or name
+          # unknown is "not published"; 200 is "published"; anything else
+          # refuses, so a doubt never lets this workflow write a version twice.
+          code="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -H @"$RUNNER_TEMP/reg-auth" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+            "$REG_API/manifests/$VERSION")"
+          case "$code" in
+            404)
+              if ! jq -e '[.errors[]?.code] | any(. == "MANIFEST_UNKNOWN" or . == "NAME_UNKNOWN")' "$RUNNER_TEMP/tag.json" > /dev/null; then
+                echo "refused: the registry answered 404 without saying the tag is unknown"; exit 1
+              fi
+              echo "$VERSION is not published" ;;
+            200) echo "refused: $VERSION is already published"; exit 1 ;;
+            *) echo "refused: the registry answered $code"; exit 1 ;;
+          esac
+      - name: Images, one for each architecture, pushed by digest
+        run: |
+          # The Dockerfile copies one binary, dist/squawk, into an empty image.
+          # Each architecture's binary is built in turn (the toolchain go.mod
+          # pins, no cgo, -trimpath, stamped with its commit), checked, and
+          # its image built from the Dockerfile and pushed by digest, untagged.
+          mkdir -p "$RUNNER_TEMP/bin"
+          for arch in amd64 arm64; do
+            rm -rf dist && mkdir dist
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -buildvcs=true -o dist/squawk ./cmd/squawk
+            file -b dist/squawk
+            case "$(file -b dist/squawk)" in *"statically linked"*) ;; *) echo "not static"; exit 1 ;; esac
+            test "$(readelf -lW dist/squawk | grep -c INTERP || true)" = 0
+            go version -m dist/squawk | tee "$RUNNER_TEMP/buildinfo-$arch.txt"
+            for want in "vcs.revision=$(git rev-parse HEAD)" vcs.modified=false CGO_ENABLED=0 -trimpath=true "GOARCH=$arch"; do
+              grep -Fqx "	build	$want" "$RUNNER_TEMP/buildinfo-$arch.txt" || { echo "the binary lacks $want"; exit 1; }
+            done
+            cp dist/squawk "$RUNNER_TEMP/bin/squawk-linux-$arch"
+            docker buildx build --builder squawk --platform "linux/$arch" --provenance=false --sbom=false \
+              --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,oci-mediatypes=true,push=true" \
+              --metadata-file "$RUNNER_TEMP/meta-$arch.json" .
+            jq -ce --arg a "$arch" '."containerimage.descriptor" | {mediaType, digest, size, platform: {architecture: $a, os: "linux"}}' \
+              "$RUNNER_TEMP/meta-$arch.json" > "$RUNNER_TEMP/desc-$arch.json"
+            cat "$RUNNER_TEMP/desc-$arch.json"
+          done
+      - name: Index, pushed by digest
+        id: index
+        run: |
+          jq -cn --slurpfile a "$RUNNER_TEMP/desc-amd64.json" --slurpfile b "$RUNNER_TEMP/desc-arm64.json" \
+            '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: [$a[0], $b[0]]}' \
+            | tr -d '\n' > "$RUNNER_TEMP/index.json"
+          index="sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d' ' -f1)"
+          curl -fsS -X PUT -H @"$RUNNER_TEMP/reg-auth" -H 'Content-Type: application/vnd.oci.image.index.v1+json' \
+            --data-binary @"$RUNNER_TEMP/index.json" -D "$RUNNER_TEMP/put.txt" -o /dev/null "$REG_API/manifests/$index"
+          grep -iqx "docker-content-digest: $index"$'\r' "$RUNNER_TEMP/put.txt" || { echo "the registry did not store $index"; exit 1; }
+          echo "index $index"
+          {
+            echo "index=$index"
+            echo "amd64=$(jq -r .digest "$RUNNER_TEMP/desc-amd64.json")"
+            echo "arm64=$(jq -r .digest "$RUNNER_TEMP/desc-arm64.json")"
+          } >> "$GITHUB_OUTPUT"
+      - name: SBOM (SPDX JSON, of the two binaries the images hold)
+        run: |
+          case "$(uname -m)" in x86_64) a=amd64 sum="$SYFT_SHA256_AMD64" ;; aarch64) a=arm64 sum="$SYFT_SHA256_ARM64" ;; *) exit 1 ;; esac
+          f="syft_${SYFT_VERSION}_linux_$a.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/anchore/syft/releases/download/v$SYFT_VERSION/$f"
+          echo "$sum  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft" && tar -C "$RUNNER_TEMP/syft" -xzf "$RUNNER_TEMP/$f" syft
+          SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft/syft" scan "dir:$RUNNER_TEMP/bin" \
+            --source-name "$IMAGE" --source-version "$VERSION" -o "spdx-json=$RUNNER_TEMP/squawk.spdx.json"
+          jq -e '.spdxVersion == "SPDX-2.3"' "$RUNNER_TEMP/squawk.spdx.json"
+          jq -r '.packages[] | [.name, .versionInfo] | @tsv' "$RUNNER_TEMP/squawk.spdx.json"
+      - name: Keep the SBOM with the run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: squawk-${{ needs.check.outputs.version }}.spdx.json
+          path: ${{ runner.temp }}/squawk.spdx.json
+          if-no-files-found: error
+      - name: Sign the build record
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.index }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Sign the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.index }}
+          sbom-path: ${{ runner.temp }}/squawk.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Read back by digest, and run each architecture
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+          AMD64: ${{ steps.index.outputs.amd64 }}
+          ARM64: ${{ steps.index.outputs.arm64 }}
+        run: |
+          curl -fsS -H @"$RUNNER_TEMP/reg-auth" -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            -o "$RUNNER_TEMP/index-read.json" "$REG_API/manifests/$INDEX"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/index-read.json" | cut -d' ' -f1)" = "$INDEX"
+          jq -e --arg a "$AMD64" --arg b "$ARM64" '
+            .mediaType == "application/vnd.oci.image.index.v1+json"
+            and ([.manifests[] | [.platform.os, .platform.architecture, .digest]]
+                 == [["linux", "amd64", $a], ["linux", "arm64", $b]])' "$RUNNER_TEMP/index-read.json"
+          for arch in amd64 arm64; do
+            if [ "$arch" = amd64 ]; then digest="$AMD64"; else digest="$ARM64"; fi
+            ref="$IMAGE@$digest"
+            docker pull --quiet "$ref"
+            docker image inspect "$ref" | jq -e --arg a "$arch" '.[0] | .Os == "linux" and .Architecture == $a
+              and .Config.User == "65532:65532" and .Config.Entrypoint == ["/squawk"]
+              and (.RootFS.Layers | length) == 1'
+            out="$(docker run --rm --platform "linux/$arch" --network none --read-only "$ref" version)"
+            echo "$arch: $out"
+            test "$out" = "{\"squawk_version\":\"$VERSION\",\"contract_version\":\"1.1\"}"
+            if docker run --rm --platform "linux/$arch" --network none --entrypoint /bin/sh "$ref" -c true 2> /dev/null; then
+              echo "$arch: the image has a shell"; exit 1
+            fi
+          done
+      - name: Check both signed records against this repository, workflow and commit
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+        run: |
+          for from in github registry; do
+            extra=()
+            [ "$from" = registry ] && extra=(--bundle-from-oci)
+            for type in https://slsa.dev/provenance/v1 https://spdx.dev/Document/v2.3; do
+              echo "== $type, from the $from"
+              gh attestation verify "oci://$IMAGE@$INDEX" "${extra[@]}" \
+                --repo "$REPO" \
+                --signer-workflow "$REPO/.github/workflows/release.yml" \
+                --source-digest "$SHA" \
+                --source-ref "refs/tags/$TAG" \
+                --deny-self-hosted-runners \
+                --predicate-type "$type"
+            done
+          done
+      - name: Refuse a version already published, again before the tag
+        run: |
+          # The registry answers the version's tag: 404 with manifest or name
+          # unknown is "not published"; 200 is "published"; anything else
+          # refuses, so a doubt never lets this workflow write a version twice.
+          code="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -H @"$RUNNER_TEMP/reg-auth" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+            "$REG_API/manifests/$VERSION")"
+          case "$code" in
+            404)
+              if ! jq -e '[.errors[]?.code] | any(. == "MANIFEST_UNKNOWN" or . == "NAME_UNKNOWN")' "$RUNNER_TEMP/tag.json" > /dev/null; then
+                echo "refused: the registry answered 404 without saying the tag is unknown"; exit 1
+              fi
+              echo "$VERSION is not published" ;;
+            200) echo "refused: $VERSION is already published"; exit 1 ;;
+            *) echo "refused: the registry answered $code"; exit 1 ;;
+          esac
+      - name: Version tag
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+        run: |
+          # The same bytes, now under the version: the tag names the index
+          # signed and proven above. This is the release's last write.
+          curl -fsS -X PUT -H @"$RUNNER_TEMP/reg-auth" -H 'Content-Type: application/vnd.oci.image.index.v1+json' \
+            --data-binary @"$RUNNER_TEMP/index.json" -D "$RUNNER_TEMP/put.txt" -o /dev/null "$REG_API/manifests/$VERSION"
+          grep -iqx "docker-content-digest: $INDEX"$'\r' "$RUNNER_TEMP/put.txt"
+          curl -fsS -H @"$RUNNER_TEMP/reg-auth" -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            -o "$RUNNER_TEMP/tag-read.json" "$REG_API/manifests/$VERSION"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/tag-read.json" | cut -d' ' -f1)" = "$INDEX"
+          echo "$IMAGE:$VERSION is $INDEX"
+      - name: Run summary
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+          AMD64: ${{ steps.index.outputs.amd64 }}
+          ARM64: ${{ steps.index.outputs.arm64 }}
+        run: |
+          {
+            echo "## squawk $VERSION"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image (both architectures) | \`$IMAGE@$INDEX\` |"
+            echo "| linux/amd64 | \`$AMD64\` |"
+            echo "| linux/arm64 | \`$ARM64\` |"
+            echo "| Commit | \`$SHA\` |"
+            echo "| Tag | \`$TAG\` |"
+            echo
+            echo "Verify: \`gh attestation verify oci://$IMAGE@$INDEX --repo $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-digest $SHA\`, and again with \`--predicate-type https://spdx.dev/Document/v2.3\` for the SBOM."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
