@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -322,8 +323,13 @@ func checkRefusal(out, says string, packages map[string]bool) string {
 
 // markedBinary builds squawk with one statement put before main's first: it
 // writes the mark to descriptor 3, which the test hands the process. The source
-// is changed for this build only, through the go command's overlay.
-const mark = "begun"
+// is changed for this build only, through the go command's overlay. If the mark
+// cannot be written whole, the process ends there with status 9, which Go gives
+// to nothing, so that a failed write is never taken for a main not reached.
+const (
+	mark     = "begun"
+	unmarked = 9
+)
 
 func markedBinary(t *testing.T) string {
 	t.Helper()
@@ -337,7 +343,7 @@ func markedBinary(t *testing.T) string {
 	}
 	dir := t.TempDir()
 	marked := filepath.Join(dir, "main.go")
-	src = bytes.Replace(src, []byte(main), []byte(main+"\t_, _ = syscall.Write(3, []byte(\""+mark+"\"))\n"), 1)
+	src = bytes.Replace(src, []byte(main), []byte(main+fmt.Sprintf("\tif n, err := syscall.Write(3, []byte(%q)); n != %d || err != nil {\n\t\tos.Exit(%d)\n\t}\n", mark, len(mark), unmarked)), 1)
 	if err := os.WriteFile(marked, src, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +376,11 @@ func runMarked(t *testing.T, bin, name, value string) (string, error) {
 		t.Fatal(err)
 	}
 	defer left.Close()
+	return runMarkedTo(t, bin, name, value, left)
+}
+
+func runMarkedTo(t *testing.T, bin, name, value string, left *os.File) (string, error) {
+	t.Helper()
 	cmd := exec.Command(bin, "version")
 	cmd.Env = []string{name + "=" + value}
 	cmd.ExtraFiles = []*os.File{left}
@@ -384,13 +395,23 @@ func runMarked(t *testing.T, bin, name, value string) (string, error) {
 // A setting that Go refuses stops the process with status 2 and Go's message on
 // it, before main's first statement: the same source, with a mark put before
 // that statement, leaves none. The controls leave it: a setting Go takes, and
-// one it complains of and goes on.
+// one it complains of and goes on. The last control cannot write it, and ends
+// with a status that no refused case takes.
 func TestRefusedSettingStopsGoItself(t *testing.T) {
 	packages, marked := ownPackages(t), markedBinary(t)
 	for _, value := range []string{"http2debug=2", "cpu.nosuch=zz"} {
 		if got, err := runMarked(t, marked, "GODEBUG", value); got != mark || err != nil {
 			t.Errorf("control %s: mark %q, ended with %v; want the mark and status 0", value, got, err)
 		}
+	}
+	unwritable, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unwritable.Close()
+	var noMark *exec.ExitError
+	if got, err := runMarkedTo(t, marked, "GODEBUG", "http2debug=2", unwritable); got != "" || !errors.As(err, &noMark) || noMark.ExitCode() != unmarked {
+		t.Errorf("control without a mark: mark %q, ended with %v; want no mark and status %d", got, err, unmarked)
 	}
 	removed := func(name, value, since string) [3]string {
 		return [3]string{"GODEBUG", name + "=" + value, `fatal error: removed GODEBUG "` + name + `" set to old value "` + value +
