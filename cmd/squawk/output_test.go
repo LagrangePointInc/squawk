@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -24,8 +26,8 @@ import (
 
 // The process's whole output is squawk's own closed line on standard output,
 // whatever the libraries it is built with write (H9): standard error stays
-// empty, under every debug setting an environment variable turns on, whatever
-// the endpoint sends, and when the process crashes.
+// empty. Each test below shows it for the settings, the endpoint's faults or the
+// crash it names.
 
 // runs starts the binary, waits for its first attempt line, sends it sig and
 // waits for its end. It returns its standard error and how it ended; its
@@ -80,7 +82,7 @@ func (p *proc) endpoint(t *testing.T, auth *testauth.Authority, base string) {
 	p.add(strings.TrimPrefix(base, "https://"))
 }
 
-// Every debug setting that makes a library squawk uses write, over both
+// The debug settings found to make a library squawk uses write, over both
 // protocols. Each request is also checked: over HTTP/2, which a real endpoint
 // speaks, it is H2's as it is over HTTP/1.1.
 func TestNoDebugSettingWritesOutput(t *testing.T) {
@@ -126,8 +128,8 @@ func TestNoDebugSettingWritesOutput(t *testing.T) {
 }
 
 // Go can write before the program's first statement, which no program can stop.
-// The tests below take the settings found to make this toolchain do it, one by
-// one, and hold standard error to what each is known to write. They say nothing
+// The tests below take settings found to make this toolchain do it, one by one,
+// and hold standard error to what each is known to write. They say nothing
 // of a setting they do not name.
 
 // trace is one form of a runtime trace's line, as the pieces the runtime
@@ -288,10 +290,9 @@ var (
 )
 
 // checkRefusal returns what is wrong with what Go wrote when it refused a
-// setting ("" for nothing): its message, exactly, then one stack, whole. The
-// stack is the proof that the program had not begun: it is the main
-// goroutine's, or the runtime's from before there is one, and a main goroutine
-// that had reached squawk's first statement has main.main on its stack.
+// setting ("" for nothing): its message, exactly, then lines of one stack and
+// nothing else, none of them squawk's. It holds what is written, no more: a
+// stack can be cut short, so this does not show how far the process had come.
 func checkRefusal(out, says string, packages map[string]bool) string {
 	stack, ok := strings.CutPrefix(out, says+"\n\n")
 	if !ok {
@@ -302,7 +303,7 @@ func checkRefusal(out, says string, packages map[string]bool) string {
 		return "no stack of the main goroutine or the runtime follows the message"
 	}
 	if len(lines) < 3 || len(lines)%2 != 1 {
-		return "the stack is not whole"
+		return "there is no stack, or half a frame"
 	}
 	for i := 1; i < len(lines); i += 2 {
 		frame, place := stackFrame.FindStringSubmatch(lines[i]), stackPlace.FindStringSubmatch(lines[i+1])
@@ -310,7 +311,7 @@ func checkRefusal(out, says string, packages map[string]bool) string {
 			return "a line is not of a stack's form"
 		}
 		if frame[1] == "main" || strings.HasPrefix(frame[1], "squawk/") {
-			return "squawk had begun"
+			return "a frame is squawk's"
 		}
 		if !packages[frame[1]] || place[1] != frame[1] {
 			return "a frame names something that is no package of Go's in the binary"
@@ -319,10 +320,78 @@ func checkRefusal(out, says string, packages map[string]bool) string {
 	return ""
 }
 
-// A setting that Go refuses stops Go itself, with status 2, its message on the
-// setting and a stack that squawk is not on.
+// markedBinary builds squawk with one statement put before main's first: it
+// writes the mark to descriptor 3, which the test hands the process. The source
+// is changed for this build only, through the go command's overlay.
+const mark = "begun"
+
+func markedBinary(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const main = "\nfunc main() {\n"
+	if bytes.Count(src, []byte(main)) != 1 {
+		t.Fatal("main.go has no one main to mark")
+	}
+	dir := t.TempDir()
+	marked := filepath.Join(dir, "main.go")
+	src = bytes.Replace(src, []byte(main), []byte(main+"\t_, _ = syscall.Write(3, []byte(\""+mark+"\"))\n"), 1)
+	if err := os.WriteFile(marked, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.Abs("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {real: marked}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, bin := filepath.Join(dir, "overlay.json"), filepath.Join(dir, "squawk")
+	if err := os.WriteFile(file, overlay, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	build := exec.Command("go", "build", "-trimpath", "-overlay", file, "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	return bin
+}
+
+// runMarked runs the marked binary's version command under one setting, and
+// returns what it left on descriptor 3 and how it ended.
+func runMarked(t *testing.T, bin, name, value string) (string, error) {
+	t.Helper()
+	left, err := os.Create(filepath.Join(t.TempDir(), "mark"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer left.Close()
+	cmd := exec.Command(bin, "version")
+	cmd.Env = []string{name + "=" + value}
+	cmd.ExtraFiles = []*os.File{left}
+	ended := cmd.Run()
+	got, err := os.ReadFile(left.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(got), ended
+}
+
+// A setting that Go refuses stops the process with status 2 and Go's message on
+// it, before main's first statement: the same source, with a mark put before
+// that statement, leaves none. The controls leave it: a setting Go takes, and
+// one it complains of and goes on.
 func TestRefusedSettingStopsGoItself(t *testing.T) {
-	packages := ownPackages(t)
+	packages, marked := ownPackages(t), markedBinary(t)
+	for _, value := range []string{"http2debug=2", "cpu.nosuch=zz"} {
+		if got, err := runMarked(t, marked, "GODEBUG", value); got != mark || err != nil {
+			t.Errorf("control %s: mark %q, ended with %v; want the mark and status 0", value, got, err)
+		}
+	}
 	removed := func(name, value, since string) [3]string {
 		return [3]string{"GODEBUG", name + "=" + value, `fatal error: removed GODEBUG "` + name + `" set to old value "` + value +
 			`" in environment (https://go.dev/doc/godebug#go-` + since + `)`}
@@ -355,9 +424,12 @@ func TestRefusedSettingStopsGoItself(t *testing.T) {
 				t.Errorf("standard error (%d bytes): %s", errOut.Len(), wrong)
 			}
 			testauth.CheckNoSecrets(t, "standard error", errOut.Bytes(), p.all())
+			if got, err := runMarked(t, marked, tc[0], tc[1]); got != "" || !errors.As(err, &ee) || ee.ExitCode() != 2 {
+				t.Errorf("the marked binary: mark %q, ended with %v; want no mark and status 2", got, err)
+			}
 		})
 	}
-	// The check itself.
+	// The check of what is written, itself.
 	const (
 		says  = "panic: x"
 		head  = says + "\n\ngoroutine 1 [running]:\n"

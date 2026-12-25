@@ -13,7 +13,8 @@ import (
 // it had arrived, with no http_status: a 200 says nothing until its body has
 // come. An error answer cut off the same way is http_error with its status: the
 // endpoint has answered other than success, and only its reason is not known
-// ("other"), whatever came of it. An answer the endpoint itself cut short is bad_response.
+// ("other"), whatever came of it. A 200 answer that the
+// endpoint itself cut short is bad_response.
 func TestAnswerCutOffByTheBound(t *testing.T) {
 	// hold sends a status and the start of a body, then nothing until squawk
 	// gives up.
