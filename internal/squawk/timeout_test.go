@@ -9,11 +9,12 @@ import (
 	"time"
 )
 
-// A request the attempt's own bound cuts off is a timeout, whatever part of
-// an answer had arrived, with no http_status: no answer was complete. The
-// controls keep bad_response for an answer that ended by itself, and
-// http_error, with its status, for an error answer.
-func TestAnswerCutOffByTheBoundIsATimeout(t *testing.T) {
+// A 200 answer the attempt's own bound cuts off is a timeout, whatever part of
+// it had arrived, with no http_status: a 200 says nothing until its body has
+// come. An error answer cut off the same way is http_error with its status: the
+// endpoint has answered other than success, and only its reason is missing
+// ("other"). An answer the endpoint itself cut short is bad_response.
+func TestAnswerCutOffByTheBound(t *testing.T) {
 	// hold sends a status and the start of a body, then nothing until squawk
 	// gives up.
 	hold := func(status int, body string) http.HandlerFunc {
@@ -39,11 +40,13 @@ func TestAnswerCutOffByTheBoundIsATimeout(t *testing.T) {
 		handler http.HandlerFunc
 		class   string
 		status  any
+		oauth   any
 	}{
-		{"headers, then nothing", hold(200, ""), "timeout", nil},
-		{"headers and part of a body", hold(200, `{"access_token":"at`), "timeout", nil},
-		{"control: the endpoint cuts its own body", cut, "bad_response", float64(200)},
-		{"control: an error answer held open", hold(503, ""), "http_error", float64(503)},
+		{"headers, then nothing", hold(200, ""), "timeout", nil, nil},
+		{"headers and part of a body", hold(200, `{"access_token":"at`), "timeout", nil, nil},
+		{"control: the endpoint cuts its own body", cut, "bad_response", float64(200), nil},
+		{"an error answer, headers only", hold(503, ""), "http_error", float64(503), "other"},
+		{"an error answer and part of its reason", hold(400, `{"error":"invalid_cl`), "http_error", float64(400), "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -55,6 +58,7 @@ func TestAnswerCutOffByTheBoundIsATimeout(t *testing.T) {
 			h.stop()
 			want(t, "failure_class", a["failure_class"], tc.class)
 			want(t, "http_status", a["http_status"], tc.status)
+			want(t, "oauth_error", a["oauth_error"], tc.oauth)
 		})
 	}
 }

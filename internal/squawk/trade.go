@@ -87,12 +87,14 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyLen+1))
 	_ = resp.Body.Close()
 	res := tradeResult{status: resp.StatusCode}
+	// Any status but 200 is an answer already: the endpoint answered other than
+	// success. A body cut off by the attempt's bound leaves only its reason out.
 	if resp.StatusCode != http.StatusOK {
 		res.failure = logline.ClassHTTPError
 		res.oauth = oauthCode(body)
 		return res
 	}
-	// An answer squawk cannot use is a bad response, unless the attempt's own
+	// A 200 answer squawk cannot use is a bad response, unless the attempt's own
 	// bound ended first: then the body was cut off, or what the transport gave
 	// raced the cut, and it is a timeout, with no status to report, as when no
 	// answer began.

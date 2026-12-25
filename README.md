@@ -106,9 +106,10 @@ copy of standard output for the log layer and to point standard output and stand
 device, so what a library or the Go runtime writes by itself (HTTP/2 or DNS debug output turned on by
 `GODEBUG`, a complaint quoting an endpoint's bytes, a crash's trace) goes nowhere. A crash is therefore
 seen only by its exit status, 2, with no `stop` line; [OPERATING.md](OPERATING.md) says what to do then.
-What the Go runtime writes before the program's first statement cannot be stopped from inside it: its
-own trace settings (`inittrace`, `schedtrace`, `gctrace`) can write package names, timings and counts
-there, before squawk has read anything.
+What Go writes before the program's first statement cannot be stopped from inside it. With `GODEBUG` or
+`GOMEMLIMIT` set, that can be a trace (`inittrace`, `schedtrace`: package names, timings, counts), a
+message quoting a setting Go does not know, or, for one it refuses, a crash's trace. squawk has read
+nothing by then.
 
 ## Layout
 

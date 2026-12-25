@@ -77,7 +77,7 @@ never carries the values compared, the endpoint's text, an address or an error m
 | `connect` | No connection to the token endpoint: refused, unreachable, reset, or another transport failure. | The network path to the authorization server: the pod's egress policy, any ingress or proxy in front of the server, and the server's health. |
 | `timeout` | No complete answer within the bound on one attempt (30 s for reading the projected token and the request together). A 200 answer that had begun and was cut off by the bound is here too; the line carries no `http_status`. | The authorization server's health and latency, then the network path to it. |
 | `tls` | TLS to the token endpoint failed, most often certificate verification. squawk never skips verification. | `SQUAWK_CA_BUNDLE`: that it holds the issuing chain of the endpoint's current certificate (after a certificate or CA rotation it may not); that the URL's host name is one the certificate names; anything intercepting TLS on the path. |
-| `http_error` | The endpoint answered with a status other than 200; `http_status` and `oauth_error` say how. | `oauth_error`: `invalid_client` or `unauthorized_client` point at the authorization server's client and its trust of the cluster's token issuer; `invalid_grant` at the projected token (its issuer, audience or age); `server_error` or `temporarily_unavailable`, or a 5xx with `other`, at the server's health; a 4xx with `other` at a proxy answering in its place. |
+| `http_error` | The endpoint answered with a status other than 200; `http_status` and `oauth_error` say how. An error answer cut off by the attempt's bound is here too, with `oauth_error` `other`. | `oauth_error`: `invalid_client` or `unauthorized_client` point at the authorization server's client and its trust of the cluster's token issuer; `invalid_grant` at the projected token (its issuer, audience or age); `server_error` or `temporarily_unavailable`, or a 5xx with `other`, at the server's health; a 4xx with `other` at a proxy answering in its place. |
 | `bad_response` | A 200 answer squawk could not use: not JSON, no access token, an `expires_in` that is missing or out of range, or a token whose lifetime, counted from the attempt's start, was over when the answer arrived. | That the URL is the token endpoint itself and not a page in front of it; the lifetime the server gives access tokens against how long its answers take. |
 | `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. When the token could not be written, the token on disk is the earlier one, if any; when only the record failed, it is the new one, and the success is not counted. Either way squawk tries to remove it once the expiry it goes by has passed, unless a later attempt has replaced it; that expiry can be earlier than the token's own, and the removal can come later than it (see "A stale pod stays ready"). | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
 
@@ -102,8 +102,9 @@ What that costs you:
   and no `config_refused` line (a refused configuration also exits 2, and says so in its line). `SIGQUIT`
   ends squawk the same way, with no dump.
 - **Go's debug settings show nothing.** `GODEBUG` in squawk's container does not help you look inside it.
-  Its runtime traces (`inittrace`, `schedtrace`, `gctrace`) can still write package names, timings and
-  counts in the moment before squawk starts; do not set it.
+  Do not set it, nor `GOMEMLIMIT`: before squawk begins, when it has read nothing, Go can still write
+  its own traces, a message quoting a setting it does not know, or, for one it refuses, a crash's
+  trace. After such a refusal the container ends with status 2 and no line at all.
 - **Exit status 3** means squawk could not take its output at start (the container has no `/dev/null`),
   or whatever read its output went away. squawk does not run without its log line.
 

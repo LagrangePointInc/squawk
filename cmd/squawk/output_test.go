@@ -11,12 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"squawk/internal/logline"
 	"squawk/internal/testauth"
 )
 
@@ -123,25 +125,158 @@ func TestNoDebugSettingWritesOutput(t *testing.T) {
 	}
 }
 
-// What the Go runtime writes before the program's first statement no program
-// can stop, and three of its own trace settings make it write then: package
-// names, timings and counts, before squawk has read anything. Nothing else
-// gets out, whatever else is set beside them.
-func TestRuntimeTracesHoldNoData(t *testing.T) {
-	for _, trace := range []string{"inittrace=1", "schedtrace=1", "gctrace=1"} {
-		t.Run(trace, func(t *testing.T) {
+// The Go runtime can write before the program's first statement, which no
+// program can stop. The three tests below hold what it writes then to its whole
+// known form, for this toolchain.
+
+// trace is one form of a runtime trace's line, as the pieces the runtime
+// writes one after the other. The output can be taken between two pieces, so
+// the last line may stop there.
+type trace []string
+
+const (
+	count = `[0-9]+`
+	msec  = `[0-9]+(?:\.[0-9]+)?`
+)
+
+var traces = map[string]trace{
+	"inittrace=1": {`init `, `(\S+)`, ` @`, msec, ` ms, `, msec, ` ms clock, `, count, ` bytes, `, count, ` allocs`},
+	"schedtrace=1": {`SCHED `, count, `ms: gomaxprocs=`, count, ` idleprocs=`, count, ` threads=`, count, ` spinningthreads=`, count,
+		` needspinning=`, count, ` idlethreads=`, count, ` runqueue=`, count, ` `, `\[ `, count, `(?: ` + count + `)*`, ` \]`,
+		` schedticks=\[ `, `(?:` + count + ` )+`, `\]`},
+}
+
+// whole matches a full line; cut matches a line that stops between pieces.
+func (tr trace) whole() *regexp.Regexp { return regexp.MustCompile(`^` + strings.Join(tr, "") + `$`) }
+
+func (tr trace) cut() *regexp.Regexp {
+	re := ""
+	for i := len(tr) - 1; i >= 0; i-- {
+		re = `(?:` + tr[i] + re + `)?`
+	}
+	return regexp.MustCompile(`^` + re + `$`)
+}
+
+// check returns what is wrong with a trace's output ("" for nothing): every
+// line has the whole known form, and names a package of the binary's own.
+func (tr trace) check(out string, packages map[string]bool) string {
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		re := tr.whole()
+		if i == len(lines)-1 {
+			re = tr.cut()
+		}
+		m := re.FindStringSubmatch(l)
+		if m == nil {
+			return "a line is not of the trace's form"
+		}
+		if len(m) > 1 && m[1] != "" && !packages[m[1]] {
+			return "a line names something that is no package of squawk's"
+		}
+	}
+	return ""
+}
+
+// ownPackages lists the packages the binary is built from.
+func ownPackages(t *testing.T) map[string]bool {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-deps", ".")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := map[string]bool{"main": true}
+	for _, p := range strings.Fields(string(out)) {
+		ps[p] = true
+	}
+	return ps
+}
+
+func TestRuntimeTracesHoldTheirFormOnly(t *testing.T) {
+	packages := ownPackages(t)
+	for name, tr := range traces {
+		t.Run(name, func(t *testing.T) {
 			p := newProc(t)
-			p.recs.expect(testauth.Exactly("start", 1), testauth.AtLeast("attempt/success", 1), testauth.Exactly("stop", 1))
+			p.recs.expect(testauth.AtLeast("start", 1), testauth.AtLeast("attempt/success", 1), testauth.AtLeast("stop", 1))
 			p.serveTLS(t, true, p.success)
-			p.env["GODEBUG"] = trace + ",http2debug=2,netdns=2"
-			errOut, _ := p.runs(t, syscall.SIGTERM)
-			for _, l := range strings.Split(strings.TrimSuffix(errOut, "\n"), "\n") {
-				if l != "" && !strings.HasPrefix(l, "init ") && !strings.HasPrefix(l, "SCHED ") && !strings.HasPrefix(l, "gc ") {
-					t.Errorf("standard error holds a line that is not a runtime trace (%d bytes)", len(l))
-					break
-				}
+			p.env["GODEBUG"] = name + ",http2debug=2,netdns=2"
+			// The scheduler's trace comes from a thread of its own, which can
+			// be too late: the output is taken first. Run until it is not.
+			errOut := ""
+			for i := 0; i < 50 && errOut == ""; i++ {
+				errOut, _ = p.runs(t, syscall.SIGTERM)
+			}
+			if errOut == "" {
+				t.Error("the setting wrote nothing: the run proves nothing")
+			}
+			if wrong := tr.check(errOut, packages); wrong != "" {
+				t.Error(wrong)
 			}
 			testauth.CheckNoSecrets(t, "standard error", []byte(errOut), p.all())
+		})
+	}
+	// The check itself: anything beside a trace's own form fails it.
+	const (
+		initLine  = "init net/http @1.2 ms, 0.034 ms clock, 5 bytes, 6 allocs"
+		schedLine = "SCHED 0ms: gomaxprocs=2 idleprocs=0 threads=4 spinningthreads=1 needspinning=0 idlethreads=0 runqueue=0 [ 1 0 ] schedticks=[ 0 0 ]"
+	)
+	for _, tc := range []struct {
+		name, out string
+		ok        bool
+	}{
+		{"inittrace=1", initLine + "\n", true},
+		{"inittrace=1", initLine + "\ninit os @1", true},
+		{"inittrace=1", "init secret @1.2 ms, 0.034 ms clock, 5 bytes, 6 allocs\n", false},
+		{"inittrace=1", initLine + " secret\n", false},
+		{"inittrace=1", "init net/http secret\n", false},
+		{"inittrace=1", initLine + "\nsecret\n", false},
+		{"inittrace=1", initLine + "\ninit os @1 secret", false},
+		{"inittrace=1", initLine + "\ninit secret", false},
+		{"inittrace=1", "init net/http @1\n", false}, // cut, and not the last
+		{"schedtrace=1", schedLine + "\n", true},
+		{"schedtrace=1", schedLine + "\nSCHED 1ms: gomaxprocs=2 idleprocs=", true},
+		{"schedtrace=1", schedLine + "secret\n", false},
+		{"schedtrace=1", "SCHED secret\n", false},
+	} {
+		if got := traces[tc.name].check(tc.out, packages) == ""; got != tc.ok {
+			t.Errorf("the check on %q = %v, want %v", tc.out, got, tc.ok)
+		}
+	}
+}
+
+// A processor option the runtime does not know: it quotes the setting's own
+// text, twice, and goes on.
+func TestUnknownProcessorOptionQuotesTheSettingOnly(t *testing.T) {
+	p := newProc(t)
+	p.recs.expect(testauth.Exactly("start", 1), testauth.AtLeast("attempt/success", 1), testauth.Exactly("stop", 1))
+	p.env["GODEBUG"] = "cpu.nosuch=zz,http2debug=2"
+	errOut, _ := p.runs(t, syscall.SIGTERM)
+	const says = `: value "zz" not supported for cpu option "nosuch"` + "\n"
+	if errOut != "GODEBUG"+says+"GODEBUG sys/cpu"+says {
+		t.Errorf("standard error holds %d bytes, want the runtime's two lines on the setting", len(errOut))
+	}
+}
+
+// A setting that Go refuses ends the process, with a crash's trace, before
+// squawk's first statement: there is no start line, so nothing was read.
+func TestRefusedSettingEndsBeforeSquawkBegins(t *testing.T) {
+	for _, kv := range [][2]string{{"GODEBUG", "fips140=zz"}, {"GODEBUG", "tlsrsakex=1"}, {"GOMEMLIMIT", "zz"}} {
+		t.Run(kv[0]+"="+kv[1], func(t *testing.T) {
+			p := newProc(t)
+			p.recs.expectNoLines()
+			p.env[kv[0]] = kv[1]
+			cmd := p.command(p.env)
+			var out, errOut bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &errOut
+			var ee *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &ee) || ee.ExitCode() != 2 {
+				t.Errorf("ended with %v, want status 2", err)
+			}
+			if out.Len() != 0 {
+				t.Errorf("standard output holds %d bytes, want none", out.Len())
+			}
+			testauth.CheckNoSecrets(t, "standard error", errOut.Bytes(), p.all())
 		})
 	}
 }
@@ -239,8 +374,9 @@ func TestLostReaderEndsTheProcess(t *testing.T) {
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Error("the process ended with status 0")
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != logline.ExitNoOutput {
+			t.Errorf("the process ended with %v, want status %d", err, logline.ExitNoOutput)
 		}
 	case <-time.After(10 * time.Second):
 		_ = cmd.Process.Kill()
