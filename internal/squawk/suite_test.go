@@ -1450,7 +1450,7 @@ func TestCanaryCheckPositiveControl(t *testing.T) {
 func TestSourceRules(t *testing.T) {
 	forbidden := []string{
 		"Insecure" + "SkipVerify", "SystemCert" + "Pool", "net." + "Listen", "Listen" + "Packet",
-		"ListenAnd" + "Serve", "http." + "Serve", "golang.org" + "/x/", "os." + "Stderr", "fmt" + ".",
+		"ListenAnd" + "Serve", "http." + "Serve", "golang.org" + "/x/", "os." + "Stderr", "os." + "Stdout", "fmt" + ".",
 		`"lo` + `g"`, `"log` + `/slog"`, "print" + "ln(", "httputil", "unsafe" + ".", "os/" + "exec",
 	}
 	scan := func(name, src string) []string {
@@ -1459,9 +1459,6 @@ func TestSourceRules(t *testing.T) {
 			if strings.Contains(src, f) {
 				hits = append(hits, name+": "+f)
 			}
-		}
-		if strings.Contains(src, "os."+"Stdout") && !strings.HasSuffix(name, filepath.Join("cmd", "squawk", "main.go")) {
-			hits = append(hits, name+": os."+"Stdout")
 		}
 		return hits
 	}
