@@ -92,9 +92,18 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 		res.oauth = oauthCode(body)
 		return res
 	}
+	// An answer squawk cannot use is a bad response, unless the attempt's own
+	// bound ended first: then the body was cut off, or what the transport gave
+	// raced the cut, and it is a timeout, with no status to report, as when no
+	// answer began.
+	unusable := func(err error) tradeResult {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || isTimeout(err) {
+			return tradeResult{failure: logline.ClassTimeout}
+		}
+		return tradeResult{failure: logline.ClassBadResponse, status: res.status}
+	}
 	if err != nil || len(body) > maxBodyLen {
-		res.failure = logline.ClassBadResponse
-		return res
+		return unusable(err)
 	}
 	var ok struct {
 		AccessToken *string      `json:"access_token"`
@@ -103,13 +112,11 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.UseNumber()
 	if dec.Decode(&ok) != nil || ok.AccessToken == nil || ok.ExpiresIn == nil {
-		res.failure = logline.ClassBadResponse
-		return res
+		return unusable(nil)
 	}
 	exp, err := ok.ExpiresIn.Int64()
 	if err != nil || exp <= 0 || exp > maxExpiresIn || !printable(*ok.AccessToken) {
-		res.failure = logline.ClassBadResponse
-		return res
+		return unusable(nil)
 	}
 	res.token = *ok.AccessToken
 	res.expiresIn = exp
@@ -158,12 +165,13 @@ func classifyTransport(err error) logline.FailureClass {
 		errors.As(err, &cie) || errors.As(err, &rhe) || errors.As(err, &ale) {
 		return logline.ClassTLS
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return logline.ClassTimeout
-	}
-	var nerr net.Error
-	if errors.As(err, &nerr) && nerr.Timeout() {
+	if isTimeout(err) {
 		return logline.ClassTimeout
 	}
 	return logline.ClassConnect
+}
+
+func isTimeout(err error) bool {
+	var nerr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &nerr) && nerr.Timeout()
 }
