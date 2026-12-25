@@ -246,15 +246,16 @@ func TestRuntimeTracesHoldTheirFormOnly(t *testing.T) {
 }
 
 // A processor option the runtime does not know: it quotes the setting's own
-// text, twice, and goes on.
+// text, once or twice (its copy for the cryptography packages is not in every
+// architecture's binary), and goes on.
 func TestUnknownProcessorOptionQuotesTheSettingOnly(t *testing.T) {
 	p := newProc(t)
 	p.recs.expect(testauth.Exactly("start", 1), testauth.AtLeast("attempt/success", 1), testauth.Exactly("stop", 1))
 	p.env["GODEBUG"] = "cpu.nosuch=zz,http2debug=2"
 	errOut, _ := p.runs(t, syscall.SIGTERM)
 	const says = `: value "zz" not supported for cpu option "nosuch"` + "\n"
-	if errOut != "GODEBUG"+says+"GODEBUG sys/cpu"+says {
-		t.Errorf("standard error holds %d bytes, want the runtime's two lines on the setting", len(errOut))
+	if errOut != "GODEBUG"+says && errOut != "GODEBUG"+says+"GODEBUG sys/cpu"+says {
+		t.Errorf("standard error holds %d bytes, want the runtime's line or two on the setting", len(errOut))
 	}
 }
 
