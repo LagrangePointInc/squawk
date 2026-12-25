@@ -87,25 +87,28 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyLen+1))
 	_ = resp.Body.Close()
 	res := tradeResult{status: resp.StatusCode}
+	// Whether the attempt's own bound ended before the answer did: then the
+	// body was cut off, or what the transport gave raced the cut.
+	cut := errors.Is(ctx.Err(), context.DeadlineExceeded) || isTimeout(err)
 	// Any status but 200 is an answer already: the endpoint answered other than
-	// success. A body cut off by the attempt's bound leaves only its reason out.
+	// success. A body that did not come to its end gives no reason, even when what
+	// came of it reads as one.
 	if resp.StatusCode != http.StatusOK {
 		res.failure = logline.ClassHTTPError
-		res.oauth = oauthCode(body)
+		res.oauth = logline.OAuthOther
+		if err == nil && !cut {
+			res.oauth = oauthCode(body)
+		}
 		return res
 	}
-	// A 200 answer squawk cannot use is a bad response, unless the attempt's own
-	// bound ended first: then the body was cut off, or what the transport gave
-	// raced the cut, and it is a timeout, with no status to report, as when no
-	// answer began.
-	unusable := func(err error) tradeResult {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || isTimeout(err) {
-			return tradeResult{failure: logline.ClassTimeout}
-		}
-		return tradeResult{failure: logline.ClassBadResponse, status: res.status}
+	// A 200 answer squawk cannot use is a bad response; one that was cut off is
+	// a timeout, with no status to report, as when no answer began.
+	unusable := tradeResult{failure: logline.ClassBadResponse, status: res.status}
+	if cut {
+		unusable = tradeResult{failure: logline.ClassTimeout}
 	}
 	if err != nil || len(body) > maxBodyLen {
-		return unusable(err)
+		return unusable
 	}
 	var ok struct {
 		AccessToken *string      `json:"access_token"`
@@ -114,11 +117,11 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.UseNumber()
 	if dec.Decode(&ok) != nil || ok.AccessToken == nil || ok.ExpiresIn == nil {
-		return unusable(nil)
+		return unusable
 	}
 	exp, err := ok.ExpiresIn.Int64()
 	if err != nil || exp <= 0 || exp > maxExpiresIn || !printable(*ok.AccessToken) {
-		return unusable(nil)
+		return unusable
 	}
 	res.token = *ok.AccessToken
 	res.expiresIn = exp

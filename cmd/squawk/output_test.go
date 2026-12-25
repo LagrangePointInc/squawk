@@ -125,9 +125,10 @@ func TestNoDebugSettingWritesOutput(t *testing.T) {
 	}
 }
 
-// The Go runtime can write before the program's first statement, which no
-// program can stop. The three tests below hold what it writes then to its whole
-// known form, for this toolchain.
+// Go can write before the program's first statement, which no program can stop.
+// The tests below take the settings found to make this toolchain do it, one by
+// one, and hold standard error to what each is known to write. They say nothing
+// of a setting they do not name.
 
 // trace is one form of a runtime trace's line, as the pieces the runtime
 // writes one after the other. The output can be taken between two pieces, so
@@ -259,14 +260,87 @@ func TestUnknownProcessorOptionQuotesTheSettingOnly(t *testing.T) {
 	}
 }
 
-// A setting that Go refuses ends the process, with a crash's trace, before
-// squawk's first statement: there is no start line, so nothing was read.
-func TestRefusedSettingEndsBeforeSquawkBegins(t *testing.T) {
-	for _, kv := range [][2]string{{"GODEBUG", "fips140=zz"}, {"GODEBUG", "tlsrsakex=1"}, {"GOMEMLIMIT", "zz"}} {
-		t.Run(kv[0]+"="+kv[1], func(t *testing.T) {
+// Go's own self-tests, which one setting makes it name as they pass.
+func TestSelfTestsWriteKnownNamesOnly(t *testing.T) {
+	known := map[string]bool{"fips140: verified code+data": true}
+	for _, n := range []string{"cSHAKE128", "SHA2-256", "SHA2-512", "HMAC-SHA2-256", "AES-CBC", "CTR_DRBG",
+		"CounterKDF", "HKDF-SHA2-256", "TLSv1.2-SHA2-256", "TLSv1.3-SHA2-256"} {
+		known["FIPS 140-3 self-test passed: "+n] = true
+	}
+	p := newProc(t)
+	p.recs.expect(testauth.Exactly("start", 1), testauth.AtLeast("attempt/success", 1), testauth.Exactly("stop", 1))
+	p.env["GODEBUG"] = "fips140=debug,http2debug=2"
+	errOut, _ := p.runs(t, syscall.SIGTERM)
+	if !strings.HasSuffix(errOut, "\n") {
+		t.Errorf("standard error holds %d bytes and no whole line: the run proves nothing", len(errOut))
+	}
+	for _, l := range strings.Split(strings.TrimSuffix(errOut, "\n"), "\n") {
+		if !known[l] {
+			t.Errorf("standard error holds a line that names no self-test known (%d bytes)", len(l))
+		}
+	}
+}
+
+var (
+	stackHead  = regexp.MustCompile(`^(goroutine 1 \[running(, locked to thread)?\]|runtime stack):$`)
+	stackFrame = regexp.MustCompile(`^((?:[a-z0-9_.-]+/)*[a-z0-9_]+)\.[A-Za-z0-9_.()*]+\([0-9a-fx?, {}.]*\)$`)
+	stackPlace = regexp.MustCompile(`^\t([a-z0-9_./-]+)/[a-z0-9_]+\.(?:go|s):[0-9]+ \+0x[0-9a-f]+(?: fp=0x[0-9a-f]+ sp=0x[0-9a-f]+ pc=0x[0-9a-f]+)?$`)
+)
+
+// checkRefusal returns what is wrong with what Go wrote when it refused a
+// setting ("" for nothing): its message, exactly, then one stack, whole. The
+// stack is the proof that the program had not begun: it is the main
+// goroutine's, or the runtime's from before there is one, and a main goroutine
+// that had reached squawk's first statement has main.main on its stack.
+func checkRefusal(out, says string, packages map[string]bool) string {
+	stack, ok := strings.CutPrefix(out, says+"\n\n")
+	if !ok {
+		return "it does not begin with Go's message on the setting"
+	}
+	lines := strings.Split(strings.TrimSuffix(stack, "\n"), "\n")
+	if !stackHead.MatchString(lines[0]) {
+		return "no stack of the main goroutine or the runtime follows the message"
+	}
+	if len(lines) < 3 || len(lines)%2 != 1 {
+		return "the stack is not whole"
+	}
+	for i := 1; i < len(lines); i += 2 {
+		frame, place := stackFrame.FindStringSubmatch(lines[i]), stackPlace.FindStringSubmatch(lines[i+1])
+		if frame == nil || place == nil {
+			return "a line is not of a stack's form"
+		}
+		if frame[1] == "main" || strings.HasPrefix(frame[1], "squawk/") {
+			return "squawk had begun"
+		}
+		if !packages[frame[1]] || place[1] != frame[1] {
+			return "a frame names something that is no package of Go's in the binary"
+		}
+	}
+	return ""
+}
+
+// A setting that Go refuses stops Go itself, with status 2, its message on the
+// setting and a stack that squawk is not on.
+func TestRefusedSettingStopsGoItself(t *testing.T) {
+	packages := ownPackages(t)
+	removed := func(name, value, since string) [3]string {
+		return [3]string{"GODEBUG", name + "=" + value, `fatal error: removed GODEBUG "` + name + `" set to old value "` + value +
+			`" in environment (https://go.dev/doc/godebug#go-` + since + `)`}
+	}
+	for _, tc := range [][3]string{
+		{"GODEBUG", "fips140=zz", "panic: fips140: unknown GODEBUG setting fips140=zz"},
+		{"GODEBUG", "tlskex=zz", "panic: crypto/tls: unknown GODEBUG setting tlskex=zz"},
+		{"GODEBUG", "tlsauth=zz", "panic: crypto/tls: unknown GODEBUG setting tlsauth=zz"},
+		{"GODEBUG", "cgocheck=2", "fatal error: cgocheck > 1 mode is no longer supported at runtime. Use GOEXPERIMENT=cgocheck2 at build time instead.\nruntime: panic before malloc heap initialized"},
+		removed("asynctimerchan", "1", "127"), removed("gotypesalias", "0", "127"), removed("tls10server", "1", "127"),
+		removed("tls3des", "1", "127"), removed("tlskyber", "0", "124"), removed("tlsrsakex", "1", "127"),
+		removed("tlsunsafeekm", "1", "127"), removed("x509keypairleaf", "0", "127"), removed("x509sha1", "1", "124"),
+		{"GOMEMLIMIT", "zz", "GOMEMLIMIT=zz\nfatal error: malformed GOMEMLIMIT; see `go doc runtime/debug.SetMemoryLimit`"},
+	} {
+		t.Run(tc[0]+"="+tc[1], func(t *testing.T) {
 			p := newProc(t)
 			p.recs.expectNoLines()
-			p.env[kv[0]] = kv[1]
+			p.env[tc[0]] = tc[1]
 			cmd := p.command(p.env)
 			var out, errOut bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &errOut
@@ -277,8 +351,39 @@ func TestRefusedSettingEndsBeforeSquawkBegins(t *testing.T) {
 			if out.Len() != 0 {
 				t.Errorf("standard output holds %d bytes, want none", out.Len())
 			}
+			if wrong := checkRefusal(errOut.String(), tc[2], packages); wrong != "" {
+				t.Errorf("standard error (%d bytes): %s", errOut.Len(), wrong)
+			}
 			testauth.CheckNoSecrets(t, "standard error", errOut.Bytes(), p.all())
 		})
+	}
+	// The check itself.
+	const (
+		says  = "panic: x"
+		head  = says + "\n\ngoroutine 1 [running]:\n"
+		inGo  = "crypto/tls.init()\n\tcrypto/tls/policy.go:22 +0x296\n"
+		begun = "main.main()\n\tmain/main.go:30 +0x1d\n"
+	)
+	for _, tc := range []struct {
+		out string
+		ok  bool
+	}{
+		{head + inGo, true},
+		{"", false},
+		{says + "\n", false},
+		{head, false},
+		{head + inGo + begun, false},
+		{head + "squawk/internal/logline.TakeOutput()\n\tsquawk/internal/logline/output.go:27 +0x1\n", false},
+		{head + inGo + "secret\n", false},
+		{head + "secret.init()\n\tsecret/policy.go:22 +0x296\n", false},
+		{head + "crypto/tls.init(secret)\n\tcrypto/tls/policy.go:22 +0x296\n", false},
+		{head + "crypto/tls.init()\n\tcrypto/tls/policy.go:22 +0x296 secret\n", false},
+		{says + " secret\n\ngoroutine 1 [running]:\n" + inGo, false},
+		{says + "\n\ngoroutine 7 [running]:\n" + inGo, false},
+	} {
+		if got := checkRefusal(tc.out, says, packages) == ""; got != tc.ok {
+			t.Errorf("the check on %q = %v, want %v", tc.out, got, tc.ok)
+		}
 	}
 }
 

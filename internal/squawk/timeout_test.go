@@ -12,8 +12,8 @@ import (
 // A 200 answer the attempt's own bound cuts off is a timeout, whatever part of
 // it had arrived, with no http_status: a 200 says nothing until its body has
 // come. An error answer cut off the same way is http_error with its status: the
-// endpoint has answered other than success, and only its reason is missing
-// ("other"). An answer the endpoint itself cut short is bad_response.
+// endpoint has answered other than success, and only its reason is not known
+// ("other"), whatever came of it. An answer the endpoint itself cut short is bad_response.
 func TestAnswerCutOffByTheBound(t *testing.T) {
 	// hold sends a status and the start of a body, then nothing until squawk
 	// gives up.
@@ -46,6 +46,7 @@ func TestAnswerCutOffByTheBound(t *testing.T) {
 		{"headers and part of a body", hold(200, `{"access_token":"at`), "timeout", nil, nil},
 		{"control: the endpoint cuts its own body", cut, "bad_response", float64(200), nil},
 		{"an error answer, headers only", hold(503, ""), "http_error", float64(503), "other"},
+		{"an error answer and a whole reason, held open", hold(400, `{"error":"invalid_client"}`), "http_error", float64(400), "other"},
 		{"an error answer and part of its reason", hold(400, `{"error":"invalid_cl`), "http_error", float64(400), "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
