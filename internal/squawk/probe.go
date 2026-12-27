@@ -44,8 +44,8 @@ func ProbeFromName(name string) (Probe, bool) {
 //     never falls: not on a failed trade, a local check's failure, a failed
 //     write or the token's removal at its expiry. Loss shows in the log line;
 //   - liveness passes while the loop has ticked within the bound, whatever
-//     the token endpoint's state. A tick further ahead of now than the bound
-//     is no evidence either; a running loop's next tick replaces it.
+//     the token endpoint's state and however the machine's clock is set: the
+//     loop and the probe count by uptime.
 func Check(p Probe, paths Paths, pol Policy, now time.Time) (bool, logline.FailureClass) {
 	st, ok := loadState(paths.StateDir)
 	if !ok {
@@ -59,8 +59,8 @@ func Check(p Probe, paths Paths, pol Policy, now time.Time) (bool, logline.Failu
 		}
 		return false, last
 	case ProbeLiveness:
-		since := now.Sub(fromMS(st.LastTick))
-		if st.LastTick != 0 && since <= pol.LiveBound && since >= -pol.LiveBound {
+		since := uptime() - st.LastTick
+		if st.LastTick != 0 && since >= 0 && time.Duration(since)*time.Second <= pol.LiveBound {
 			return true, logline.NoFailure
 		}
 		return false, logline.NoFailure

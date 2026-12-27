@@ -26,27 +26,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the releases' tags
           persist-credentials: false
       - name: The newest release and main, each with its own toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          released="$(git tag --list 'v*' --sort=-v:refname | sed -n 1p)"
-          test -n "$released"
+          # What GitHub itself calls the latest release, and the branch main,
+          # whatever the run was started on. If either cannot be told, it fails.
+          released="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          case "$released" in v[0-9]*) ;; *) echo "GitHub names no latest release"; exit 1 ;; esac
+          git fetch -q --no-tags origin "+refs/tags/$released:refs/scan/release" +refs/heads/main:refs/scan/main
           failed=0
-          for ref in "$released" HEAD; do
-            git worktree add -q --detach "$RUNNER_TEMP/tree-$ref" "$ref"
-            cd "$RUNNER_TEMP/tree-$ref"
+          for tree in release main; do
+            git worktree add -q --detach "$RUNNER_TEMP/tree-$tree" "refs/scan/$tree"
+            cd "$RUNNER_TEMP/tree-$tree"
             GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)"
             export GOTOOLCHAIN
             path="$PATH"
             PATH="$(go env GOROOT)/bin:$PATH"
-            echo "== $ref, $(go version)"
+            echo "== $tree, $(git rev-parse HEAD), $(go version)"
             # An exact version, checked against Go's checksum database, and built
             # with this tree's toolchain, which also stands first in the path: it
             # cannot read a Go newer than the one it was built with or finds there.
-            GOBIN="$RUNNER_TEMP/bin-$ref" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-            "$RUNNER_TEMP/bin-$ref/govulncheck" ./... || failed=1
+            GOBIN="$RUNNER_TEMP/bin-$tree" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+            "$RUNNER_TEMP/bin-$tree/govulncheck" ./... || failed=1
             PATH="$path"
             cd "$GITHUB_WORKSPACE"
           done
+          echo "read: the release $released and main"
           exit "$failed"

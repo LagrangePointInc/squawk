@@ -37,6 +37,7 @@ type Policy struct {
 	BackoffJitter  float64       // back-off varies by plus or minus this fraction
 	Tick           time.Duration // the loop wakes at least this often
 	LiveBound      time.Duration // liveness fails when the loop has not ticked for longer; above RequestTimeout
+	BundleWait     time.Duration // an attempt waits this long for the bundle's read, within RequestTimeout
 	RequestTimeout time.Duration // bound on one attempt's token read and request together, from the attempt's start
 }
 
@@ -51,6 +52,7 @@ var DefaultPolicy = Policy{
 	BackoffJitter:  0.25,
 	Tick:           5 * time.Second,
 	LiveBound:      60 * time.Second,
+	BundleWait:     5 * time.Second,
 	RequestTimeout: 30 * time.Second,
 }
 

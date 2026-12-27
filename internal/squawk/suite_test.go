@@ -564,16 +564,12 @@ func TestTransportFailures(t *testing.T) {
 // redirect.
 func TestClientConfiguration(t *testing.T) {
 	h := newHarness(t)
-	roots, ok := loadBundle(h.cfg.CABundle)
-	if !ok {
-		t.Fatal("the mounted bundle was refused")
-	}
-	c := newHTTPClient(roots, time.Second)
+	c := newHTTPClient(h.cfg.RootCAs, time.Second)
 	tr := c.Transport.(*http.Transport)
 	if tr.Proxy != nil {
 		t.Error("the transport has a proxy function")
 	}
-	if tr.TLSClientConfig.RootCAs != roots {
+	if tr.TLSClientConfig.RootCAs != h.cfg.RootCAs {
 		t.Error("the transport's roots are not the mounted bundle's pool")
 	}
 	if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
@@ -886,7 +882,12 @@ func TestProbes(t *testing.T) {
 	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, pol, time.Now()); !ok {
 		t.Error("liveness failed within the bound")
 	}
-	if ok, _ := Check(ProbeLiveness, h.cfg.Paths, pol, time.Now().Add(pol.LiveBound+time.Second)); ok {
+	stalled, _ := loadState(h.cfg.StateDir)
+	stalled.LastTick = uptime() - int64(pol.LiveBound/time.Second) - 1
+	if err := saveState(h.cfg.StateDir, stalled); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := h.probe(ProbeLiveness); ok {
 		t.Error("liveness passes with the loop stalled past the bound")
 	}
 	// With no success recorded, startup fails once less than the margin is

@@ -25,6 +25,7 @@ type Runner struct {
 	st       state // what squawk knows: the token on disk's expiry is its own
 	vol      state // what squawk's own volume holds: the last state written, or read at start
 	failures int
+	reading  chan bundleRead                 // the read of the bundle under way, if any
 	saveFn   func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
 	// The token write; defaults to writeFileAtomic (a seam for tests).
 	writeTokenFn func(path string, data []byte) error
@@ -121,7 +122,7 @@ func (r *Runner) Run(ctx context.Context) {
 
 	// The first tick is recorded before the first attempt, so liveness does
 	// not read a previous run's stale tick while that attempt is in flight.
-	r.st.LastTick = ms(r.now())
+	r.st.LastTick = uptime()
 	_ = r.save()
 
 	next := r.now()
@@ -141,7 +142,7 @@ func (r *Runner) Run(ctx context.Context) {
 			}
 			next = n
 		}
-		r.st.LastTick = ms(r.now())
+		r.st.LastTick = uptime()
 		_ = r.save()
 
 		wait := next.Sub(r.now())
@@ -180,12 +181,16 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	assertion, fc := r.read(now)
 	var roots *x509.CertPool
 	if fc == logline.NoFailure {
+		wait := min(r.Policy.BundleWait, r.Policy.RequestTimeout-r.now().Sub(start))
 		// The bundle is read for every attempt, as the token is: what it holds
 		// now is what this attempt trusts. One that cannot be used sends
 		// nothing (contract H4).
 		var ok bool
-		if roots, ok = loadBundle(r.Cfg.CABundle); !ok {
+		if roots, ok = r.readBundle(ctx, wait); !ok {
 			fc = logline.ClassTLS
+		}
+		if ctx.Err() != nil {
+			return time.Time{}, true
 		}
 	}
 	if fc == logline.NoFailure {
@@ -207,7 +212,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 			fc = logline.ClassTimeout
 		}
 	}
-	end := r.now()
+	end, tick := r.now(), uptime()
 	var life time.Duration
 	if fc == logline.NoFailure {
 		// The token's life is counted from the attempt's start, before the
@@ -261,7 +266,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		prev := r.st
 		r.st.LastSuccess, r.st.TokenExpiry, r.st.FreshUntil = ms(start), expiry, fresh
 		r.st.LastFailure = ""
-		r.st.LastTick = ms(end)
+		r.st.LastTick = tick
 		if r.save() != nil {
 			r.st = prev
 			r.st.TokenExpiry, r.st.FreshUntil = expiry, lower(prev.FreshUntil, fresh)
@@ -282,10 +287,10 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		r.failures++
 	}
 	r.st.LastFailure = fc.Code()
-	r.st.LastTick = ms(end)
-	if r.st != r.vol {
-		// After a success whose state write succeeded, the volume already
-		// holds this: no second write before the line.
+	r.st.LastTick = tick
+	if fc != logline.NoFailure {
+		// After a success the volume already holds this: no second write
+		// before the line.
 		_ = r.save()
 	}
 	a.NextAttempt = next

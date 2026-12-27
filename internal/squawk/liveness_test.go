@@ -5,23 +5,22 @@ import (
 	"time"
 )
 
-// H8: liveness counts a tick within the bound of now, on either side of it.
-func TestLivenessBoundHoldsOnBothSides(t *testing.T) {
+// H8: a loop that has not ticked for longer than the bound fails liveness,
+// and no setting of the machine's clock hides it.
+func TestLivenessFailsWhenTheLoopStops(t *testing.T) {
 	dir := t.TempDir()
-	tick := time.UnixMilli(time.Now().UnixMilli())
-	if err := saveState(dir, state{LastTick: ms(tick)}); err != nil {
-		t.Fatal(err)
-	}
-	bound := DefaultPolicy.LiveBound
+	bound := int64(DefaultPolicy.LiveBound / time.Second)
 	for _, tc := range []struct {
-		after time.Duration // now, counted from the tick
+		since int64 // seconds since the last tick
 		pass  bool
-	}{
-		{0, true}, {bound, true}, {-bound, true},
-		{bound + time.Millisecond, false}, {-bound - time.Millisecond, false}, {-24 * time.Hour, false},
-	} {
-		if ok, _ := Check(ProbeLiveness, Paths{StateDir: dir}, DefaultPolicy, tick.Add(tc.after)); ok != tc.pass {
-			t.Errorf("liveness %v from the last tick = %v, want %v", tc.after, ok, tc.pass)
+	}{{0, true}, {bound - 1, true}, {bound + 1, false}, {24 * 3600, false}, {-3600, false}} {
+		if err := saveState(dir, state{LastTick: uptime() - tc.since}); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []time.Duration{0, -24 * time.Hour, 24 * time.Hour} {
+			if ok, _ := Check(ProbeLiveness, Paths{StateDir: dir}, DefaultPolicy, time.Now().Add(step)); ok != tc.pass {
+				t.Errorf("liveness %d s after the last tick, the clock set by %v = %v, want %v", tc.since, step, ok, tc.pass)
+			}
 		}
 	}
 }
