@@ -664,8 +664,7 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 		if calls.Add(1) == 1 {
 			// The token's own expiry is counted from when the endpoint
 			// issues it; squawk counts it from the attempt's start, which is
-			// no later: the last time the runner read before its request.
-			started.Store(last.Load())
+			// no later: the last time the runner read before its first read.
 			issued.Store(time.Now().UnixNano())
 			h.success(2)(w, r)
 			return
@@ -684,6 +683,9 @@ func TestOutageKeepsTokenUntilExpiry(t *testing.T) {
 		t := time.Now()
 		last.Store(t.UnixNano())
 		return t
+	}, readFn: func(cfg *Config, now time.Time) (string, logline.FailureClass) {
+		started.CompareAndSwap(0, last.Load())
+		return readAssertion(cfg, now)
 	}})
 	a := h.waitAttempts(1)
 	want(t, "outcome", a[0]["outcome"], "success")

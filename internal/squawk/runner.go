@@ -246,7 +246,9 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		// own end returns without one.
 		if left := r.Policy.RequestTimeout - r.now().Sub(start); left > 0 {
 			actx, cancel := context.WithTimeout(ctx, left)
-			res = trade(actx, newHTTPClient(roots, r.Policy.RequestTimeout), r.Cfg.TokenEndpoint, assertion)
+			res = trade(actx, newHTTPClient(roots, r.Policy.RequestTimeout), r.Cfg.TokenEndpoint, assertion, func() logline.FailureClass {
+				return checkAssertion(&r.Cfg, assertion, r.now())
+			})
 			cancel()
 			if ctx.Err() != nil {
 				return time.Time{}, true

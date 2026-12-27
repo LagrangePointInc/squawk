@@ -70,7 +70,7 @@ never carries the values compared, the endpoint's text, an address or an error m
 |---|---|---|
 | `no_token_file` | The projected service-account token is not at its path. Nothing was sent. | The pod's projected token volume: present, mounted whole (never by sub-path) in squawk's container, at the path `SQUAWK_ASSERTION_PATH` names. |
 | `token_unreadable` | The file is there but could not be read or is not a token squawk can read: empty, too large, not a JWT, or no `exp`. Nothing was sent. | The file's ownership and mode against squawk's user; that the volume holds the projected service-account token and nothing else. |
-| `token_expired` | The projected token on disk is past its `exp`. Nothing was sent. | The kubelet's rotation of projected tokens on that node (the kubelet's health), the volume's `expirationSeconds`, and the node's clock. |
+| `token_expired` | The projected token is past its `exp`, on disk or by the time it would have been sent, when a slow read or connection outlasted it. The token was not sent. | The kubelet's rotation of projected tokens on that node (the kubelet's health), the volume's `expirationSeconds`, and the node's clock. |
 | `audience_mismatch` | The projected token's `aud` is not exactly `SQUAWK_EXPECTED_AUDIENCE`. Nothing was sent. | The platform-set values: the audience the projected volume requests against the expected audience; one of them is wrong. |
 | `subject_mismatch` | The projected token's `sub` is not exactly `SQUAWK_EXPECTED_SUBJECT`. Nothing was sent. | The platform-set values: the pod's service account and namespace against the expected subject. |
 | `dns` | The token endpoint's host name did not resolve. | The host in `SQUAWK_TOKEN_ENDPOINT`; the cluster's DNS; the pod's network policy allowing DNS. |
@@ -127,7 +127,9 @@ To find the cause of a crash, reproduce it outside the pod, against a test endpo
 - **Never count on the bundle alone to end trust in an authority that may have been abused.** The next
   attempt, at most 5 minutes after the change, goes by the new bundle if it can read it. If the mount
   hangs, squawk goes on with the bundle it read last, and no line says so: the old trust lasts until a
-  read begun after the change has ended, and ends with the attempt after that. Make the pods again. A new
+  read begun after the change has ended and its result has been handed to squawk's loop. A read that
+  ends in the same instant as an attempt's wait may count from the next attempt only, so that instant
+  costs one attempt at the most. Make the pods again. A new
   pod never has the old trust, but it must itself be able to read the bundle: where the mount hangs or
   the file is malformed, it does not start.
 - **Never copy a token out of the pod**, for debugging or otherwise: not with `exec`, not by a copy,
