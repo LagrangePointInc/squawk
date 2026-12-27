@@ -66,25 +66,38 @@ func newHTTPClient(roots *x509.CertPool, timeout time.Duration) *http.Client {
 
 // trade sends the one request the endpoint documents: a form POST of
 // grant_type, client_assertion_type and client_assertion; no client_id, no
-// secret, no Authorization header.
-func trade(ctx context.Context, client *http.Client, endpoint, assertion string) tradeResult {
+// secret, no Authorization header. check runs the assertion's local checks as
+// of the moment it is called: when the body, which alone holds the assertion,
+// is first read to be sent, with the connection already made, since the files'
+// reads and the connection take time. An assertion that fails is not sent.
+func trade(ctx context.Context, client *http.Client, endpoint, assertion string, check func() logline.FailureClass) tradeResult {
 	form := url.Values{}
 	form.Set("grant_type", grantType)
 	form.Set("client_assertion_type", clientAssertionType)
 	form.Set("client_assertion", assertion)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	text := form.Encode()
+	body := func() (io.ReadCloser, error) {
+		return io.NopCloser(&checkedBody{text: strings.NewReader(text), check: check}), nil
+	}
+	first, _ := body()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, first)
 	if err != nil {
 		return tradeResult{failure: logline.ClassConnect}
 	}
+	req.ContentLength, req.GetBody = int64(len(text)), body
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "squawk/"+logline.SquawkVersion)
 
 	resp, err := client.Do(req)
+	var held notSent
+	if errors.As(err, &held) {
+		return tradeResult{failure: held.failure}
+	}
 	if err != nil {
 		return tradeResult{failure: classifyTransport(err)}
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyLen+1))
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyLen+1))
 	_ = resp.Body.Close()
 	res := tradeResult{status: resp.StatusCode}
 	// Whether the attempt's own bound ended before the answer did: then the
@@ -97,7 +110,7 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 		res.failure = logline.ClassHTTPError
 		res.oauth = logline.OAuthOther
 		if err == nil && !cut {
-			res.oauth = oauthCode(body)
+			res.oauth = oauthCode(answer)
 		}
 		return res
 	}
@@ -107,14 +120,14 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 	if cut {
 		unusable = tradeResult{failure: logline.ClassTimeout}
 	}
-	if err != nil || len(body) > maxBodyLen {
+	if err != nil || len(answer) > maxBodyLen {
 		return unusable
 	}
 	var ok struct {
 		AccessToken *string      `json:"access_token"`
 		ExpiresIn   *json.Number `json:"expires_in"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec := json.NewDecoder(strings.NewReader(string(answer)))
 	dec.UseNumber()
 	if dec.Decode(&ok) != nil || ok.AccessToken == nil || ok.ExpiresIn == nil {
 		return unusable
@@ -127,6 +140,29 @@ func trade(ctx context.Context, client *http.Client, endpoint, assertion string)
 	res.expiresIn = exp
 	return res
 }
+
+// checkedBody is a request's body that runs check once, when it is first read,
+// and gives nothing if that fails.
+type checkedBody struct {
+	text  io.Reader
+	check func() logline.FailureClass
+}
+
+func (b *checkedBody) Read(p []byte) (int, error) {
+	if b.check != nil {
+		fc := b.check()
+		if fc != logline.NoFailure {
+			return 0, notSent{fc}
+		}
+		b.check = nil
+	}
+	return b.text.Read(p)
+}
+
+// notSent is the error of a request whose assertion failed its last check.
+type notSent struct{ failure logline.FailureClass }
+
+func (notSent) Error() string { return "the assertion is not sent" }
 
 func printable(s string) bool {
 	if s == "" || len(s) > maxBodyLen {

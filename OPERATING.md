@@ -57,8 +57,8 @@ once to remove a token file whose expiry its own volume does not record.
   workload's secrets, its sentinel file last; its own log shows each render. A healthy pod shows
   squawk's successes and the agent's renders both continuing.
 - **Probes.** squawk's startup, readiness and liveness probes pass. Liveness reads only squawk's own
-  loop (it ticked within 60 s), never the endpoint, so a failing liveness probe means squawk's loop
-  itself is stuck.
+  loop (it ticked within 60 s, counted by the kernel's monotonic clock), never the endpoint, the
+  machine's time or its sleep, so a failing liveness probe means squawk's loop itself is stuck.
 
 ## Failure classes
 
@@ -70,13 +70,13 @@ never carries the values compared, the endpoint's text, an address or an error m
 |---|---|---|
 | `no_token_file` | The projected service-account token is not at its path. Nothing was sent. | The pod's projected token volume: present, mounted whole (never by sub-path) in squawk's container, at the path `SQUAWK_ASSERTION_PATH` names. |
 | `token_unreadable` | The file is there but could not be read or is not a token squawk can read: empty, too large, not a JWT, or no `exp`. Nothing was sent. | The file's ownership and mode against squawk's user; that the volume holds the projected service-account token and nothing else. |
-| `token_expired` | The projected token on disk is past its `exp`. Nothing was sent. | The kubelet's rotation of projected tokens on that node (the kubelet's health), the volume's `expirationSeconds`, and the node's clock. |
+| `token_expired` | The projected token is past its `exp`, on disk or by the time it would have been sent, when a slow read or connection outlasted it. The token was not sent. | The kubelet's rotation of projected tokens on that node (the kubelet's health), the volume's `expirationSeconds`, and the node's clock. |
 | `audience_mismatch` | The projected token's `aud` is not exactly `SQUAWK_EXPECTED_AUDIENCE`. Nothing was sent. | The platform-set values: the audience the projected volume requests against the expected audience; one of them is wrong. |
 | `subject_mismatch` | The projected token's `sub` is not exactly `SQUAWK_EXPECTED_SUBJECT`. Nothing was sent. | The platform-set values: the pod's service account and namespace against the expected subject. |
 | `dns` | The token endpoint's host name did not resolve. | The host in `SQUAWK_TOKEN_ENDPOINT`; the cluster's DNS; the pod's network policy allowing DNS. |
 | `connect` | No connection to the token endpoint: refused, unreachable, reset, or another transport failure. | The network path to the authorization server: the pod's egress policy, any ingress or proxy in front of the server, and the server's health. |
 | `timeout` | No complete answer within the bound on one attempt (30 s for reading the projected token and the request together). A 200 answer that had begun and was cut off by the bound is here too; the line carries no `http_status`. | The authorization server's health and latency, then the network path to it. |
-| `tls` | TLS to the token endpoint failed, most often certificate verification. squawk never skips verification. | `SQUAWK_CA_BUNDLE`: that it holds the issuing chain of the endpoint's current certificate (after a certificate or CA rotation it may not); that the URL's host name is one the certificate names; anything intercepting TLS on the path. |
+| `tls` | TLS to the token endpoint failed, most often certificate verification. squawk never skips verification. A bundle file that is missing or malformed while squawk runs is here too; nothing was sent. | `SQUAWK_CA_BUNDLE`: that it is there, holds nothing but whole certificates (no other text), and holds the issuing chain of the endpoint's current certificate (after a certificate or CA rotation it may not; squawk reads the file for every attempt, so a corrected one counts from the next, with no restart); that the URL's host name is one the certificate names; anything intercepting TLS on the path. |
 | `http_error` | The endpoint answered with a status other than 200; `http_status` and `oauth_error` say how. An error answer cut off by the attempt's bound is here too, with `oauth_error` `other`. | `oauth_error`: `invalid_client` or `unauthorized_client` point at the authorization server's client and its trust of the cluster's token issuer; `invalid_grant` at the projected token (its issuer, audience or age); `server_error` or `temporarily_unavailable`, or a 5xx with `other`, at the server's health; a 4xx with `other` at a proxy answering in its place. |
 | `bad_response` | A 200 answer squawk could not use: not JSON, no access token, an `expires_in` that is missing or out of range, or a token whose lifetime, counted from the attempt's start, was over when the answer arrived. | That the URL is the token endpoint itself and not a page in front of it; the lifetime the server gives access tokens against how long its answers take. |
 | `write_failed` | squawk could not write the access token to the token volume, or could not record the success in its own volume. When the token could not be written, the token on disk is the earlier one, if any; when only the record failed, it is the new one, and the success is not counted. Either way squawk tries to remove it once the expiry it goes by has passed, unless a later attempt has replaced it; that expiry can be earlier than the token's own, and the removal can come later than it (see "A stale pod stays ready"). | The token volume and squawk's own volume: both mounted in squawk's container, writable (the root filesystem is read-only by design; the volumes are not), and with room. |
@@ -124,6 +124,14 @@ To find the cause of a crash, reproduce it outside the pod, against a test endpo
   volume in any container but squawk's and the agent's.
 - **Never skip TLS verification**, and never replace `SQUAWK_CA_BUNDLE` with a system-wide bundle.
   squawk has no option to skip it; do not put a proxy in front that does.
+- **Never count on the bundle alone to end trust in an authority that may have been abused.** The next
+  attempt, at most 5 minutes after the change, goes by the new bundle if it can read it. If the mount
+  hangs, squawk goes on with the bundle it read last, and no line says so: the old trust lasts until a
+  read begun after the change has ended and its result has been handed to squawk's loop. A read that
+  ends in the same instant as an attempt's wait may count from the next attempt only, so that instant
+  costs one attempt at the most. Make the pods again. A new
+  pod never has the old trust, but it must itself be able to read the bundle: where the mount hangs or
+  the file is malformed, it does not start.
 - **Never copy a token out of the pod**, for debugging or otherwise: not with `exec`, not by a copy,
   not into a ticket. The log line was made so that diagnosis needs none of it.
 - **Never edit squawk's own volume** (`state.json`) or delete its files to clear an alert: it holds

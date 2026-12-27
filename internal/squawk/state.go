@@ -19,7 +19,7 @@ type state struct {
 	LastSuccess int64  `json:"last_success_ms"` // the pod's most recent successful trade; 0: never
 	TokenExpiry int64  `json:"token_expiry_ms"` // the token on disk's expiry, counted from its trade; 0: none
 	FreshUntil  int64  `json:"fresh_until_ms"`  // the token on disk is current with the margin until this
-	LastTick    int64  `json:"last_tick_ms"`    // the loop's last tick
+	LastTick    tick   `json:"last_tick"`       // the loop's last tick
 	LastFailure string `json:"last_failure"`    // failure class code of the last attempt, "" on success
 }
 

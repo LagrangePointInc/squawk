@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"squawk/internal/logline"
 	"strings"
 	"testing"
 	"time"
@@ -77,7 +78,7 @@ func (l late) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestAnswerRacingTheBoundIsATimeout(t *testing.T) {
 	for _, body := range []string{"", "{}", `{"access_token":"at","expires_in":0}`} {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		res := trade(ctx, &http.Client{Transport: late{body}}, "https://localhost/token", "a.b.c")
+		res := trade(ctx, &http.Client{Transport: late{body}}, "https://localhost/token", "a.b.c", func() logline.FailureClass { return logline.NoFailure })
 		cancel()
 		if res.failure.Code() != "timeout" || res.status != 0 || res.token != "" {
 			t.Errorf("answer %q at the bound: class %s, status %d", body, res.failure.Code(), res.status)

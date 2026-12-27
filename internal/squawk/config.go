@@ -4,6 +4,7 @@
 package squawk
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"io"
@@ -33,6 +34,8 @@ const (
 	DefaultStateDir      = "/var/run/squawk/state"
 )
 
+var pemBegin = []byte("-----BEGIN ")
+
 const (
 	maxValueLen  = 4096
 	maxBundleLen = 1 << 20
@@ -48,7 +51,8 @@ type Paths struct {
 // Config is the validated configuration.
 type Config struct {
 	TokenEndpoint    string
-	RootCAs          *x509.CertPool
+	CABundle         string         // the mounted bundle's path, read afresh for every attempt
+	RootCAs          *x509.CertPool // what the bundle held at start
 	ExpectedAudience string
 	ExpectedSubject  string
 	Paths
@@ -84,7 +88,8 @@ func LoadConfig(getenv func(string) string) (Config, logline.ConfigItem, bool) {
 	}
 	c.TokenEndpoint = ep
 
-	pool, ok := loadBundle(getenv(EnvCABundle))
+	c.CABundle = getenv(EnvCABundle)
+	pool, ok := loadBundle(c.CABundle)
 	if !ok {
 		return Config{}, logline.ConfigCABundle, false
 	}
@@ -129,7 +134,9 @@ func validEndpoint(v string) bool {
 }
 
 // loadBundle reads the mounted certificate bundle: PEM CERTIFICATE blocks
-// only, at least one. The returned pool holds those certificates and nothing
+// only, at least one, with nothing but blank space between and around them, so
+// a file that is cut short or half written is refused whole. (A file cut
+// exactly between two blocks cannot be told from a shorter bundle.) The returned pool holds those certificates and nothing
 // else; the system's trust store is never consulted.
 func loadBundle(path string) (*x509.CertPool, bool) {
 	if path == "" {
@@ -147,14 +154,18 @@ func loadBundle(path string) (*x509.CertPool, bool) {
 	pool := x509.NewCertPool()
 	n := 0
 	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
+		data = bytes.TrimSpace(data)
+		if len(data) == 0 {
 			break
 		}
-		if block.Type != "CERTIFICATE" {
+		// Decode skips what it cannot read up to the next whole block: what it
+		// went over must begin with this block's first line and hold no other.
+		block, rest := pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" ||
+			!bytes.HasPrefix(data, pemBegin) || bytes.Count(data[:len(data)-len(rest)], pemBegin) != 1 {
 			return nil, false
 		}
+		data = rest
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			return nil, false
