@@ -1,0 +1,49 @@
+# The weekly scan: does the newest release, or main, hold a fault that Go has
+# published since? squawk is Go's standard library and little else, so a fault
+# there can be squawk's. A fault the code reaches fails the run. The mend is a
+# new release, and a new toolchain in go.mod when that is where the mend is.
+#
+# It runs every Monday and by hand, only reads, and publishes nothing. GitHub
+# stops a schedule after 60 days without activity in the repository: read the
+# date of the last run, not only its color.
+name: scan
+
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  known-faults:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the releases' tags
+          persist-credentials: false
+      - name: govulncheck, an exact version, checked against Go's checksum database
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: The newest release and main, each with its own toolchain
+        run: |
+          released="$(git tag --list 'v*' --sort=-v:refname | sed -n 1p)"
+          test -n "$released"
+          failed=0
+          for ref in "$released" HEAD; do
+            git worktree add -q --detach "$RUNNER_TEMP/tree-$ref" "$ref"
+            cd "$RUNNER_TEMP/tree-$ref"
+            GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)"
+            export GOTOOLCHAIN
+            echo "== $ref, $(go version)"
+            govulncheck ./... || failed=1
+            cd "$GITHUB_WORKSPACE"
+          done
+          exit "$failed"
