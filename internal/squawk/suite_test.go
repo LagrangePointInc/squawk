@@ -564,13 +564,20 @@ func TestTransportFailures(t *testing.T) {
 // redirect.
 func TestClientConfiguration(t *testing.T) {
 	h := newHarness(t)
-	c := newHTTPClient(h.cfg.RootCAs, time.Second)
+	roots, ok := loadBundle(h.cfg.CABundle)
+	if !ok {
+		t.Fatal("the mounted bundle was refused")
+	}
+	c := newHTTPClient(roots, time.Second)
 	tr := c.Transport.(*http.Transport)
 	if tr.Proxy != nil {
 		t.Error("the transport has a proxy function")
 	}
-	if tr.TLSClientConfig.RootCAs != h.cfg.RootCAs {
+	if tr.TLSClientConfig.RootCAs != roots {
 		t.Error("the transport's roots are not the mounted bundle's pool")
+	}
+	if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Error("the lowest TLS version is not set to 1.2")
 	}
 	if !tr.DisableKeepAlives {
 		t.Error("connections are kept alive")
@@ -780,7 +787,7 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 	// Well past the expiry, with the loop ticking every 10 ms, the removal
 	// has failed many times.
 	time.Sleep(time.Until(expiry) + 500*time.Millisecond)
-	before := len(h.attempts())
+	h.waitAttempts(len(h.attempts()) + 1) // attempts go on after the expiry, however slow the machine
 	if n := removed(); n != 0 {
 		t.Errorf("%d token_removed lines while the token file could not be removed", n)
 	}
@@ -798,10 +805,10 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 	if ok, code := h.probe(ProbeStartup); !ok || code != "" {
 		t.Errorf("startup = %v %q with a recorded success, want pass", ok, code)
 	}
+	restored := time.Now()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	restored := time.Now()
 	if !waitFor(5*time.Second, func() bool { return removed() == 1 }) {
 		t.Fatal("no token_removed line after the directory became writable")
 	}
@@ -822,9 +829,6 @@ func TestOutageRemovalRetriedUntilDone(t *testing.T) {
 	}
 	if st, _ := loadState(h.cfg.StateDir); st.TokenExpiry != 0 {
 		t.Error("the expiry is still pending after the removal")
-	}
-	if len(h.attempts()) <= before {
-		t.Error("no attempts during the outage after the expiry")
 	}
 	if ok, _ := h.probe(ProbeReadiness); !ok {
 		t.Error("readiness fell when the token was removed during an outage (H8)")

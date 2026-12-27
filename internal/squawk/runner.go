@@ -2,10 +2,10 @@ package squawk
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io/fs"
 	"math/rand/v2"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -22,7 +22,6 @@ type Runner struct {
 	Rand   func() float64                       // uniform in [0, 1); defaults to math/rand/v2
 	After  func(time.Duration) <-chan time.Time // the loop's wait; defaults to a timer
 
-	client   *http.Client
 	st       state // what squawk knows: the token on disk's expiry is its own
 	vol      state // what squawk's own volume holds: the last state written, or read at start
 	failures int
@@ -111,7 +110,6 @@ func (r *Runner) rand() float64 {
 // does not write the start line (the caller does, before the configuration
 // is checked).
 func (r *Runner) Run(ctx context.Context) {
-	r.client = newHTTPClient(r.Cfg.RootCAs, r.Policy.RequestTimeout)
 	r.st, _ = loadState(r.Cfg.StateDir)
 	r.vol = r.st
 	removeStaleTemps(filepath.Dir(r.Cfg.Token))
@@ -180,16 +178,26 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 	var res tradeResult
 	start := r.now()
 	assertion, fc := r.read(now)
+	var roots *x509.CertPool
 	if fc == logline.NoFailure {
-		// The read and the request share one bound from the attempt's
-		// start: the request is given only what the read has left of it,
-		// and a read that used it all sends no request (a timeout). The
+		// The bundle is read for every attempt, as the token is: what it holds
+		// now is what this attempt trusts. One that cannot be used sends
+		// nothing (contract H4).
+		var ok bool
+		if roots, ok = loadBundle(r.Cfg.CABundle); !ok {
+			fc = logline.ClassTLS
+		}
+	}
+	if fc == logline.NoFailure {
+		// The reads and the request share one bound from the attempt's
+		// start: the request is given only what the reads have left of it,
+		// and reads that used it all send no request (a timeout). The
 		// attempt's deadline is a child of the loop's context: a request it
 		// cuts off is a timeout failure with its line, and only the loop's
 		// own end returns without one.
 		if left := r.Policy.RequestTimeout - r.now().Sub(start); left > 0 {
 			actx, cancel := context.WithTimeout(ctx, left)
-			res = trade(actx, r.client, r.Cfg.TokenEndpoint, assertion)
+			res = trade(actx, newHTTPClient(roots, r.Policy.RequestTimeout), r.Cfg.TokenEndpoint, assertion)
 			cancel()
 			if ctx.Err() != nil {
 				return time.Time{}, true

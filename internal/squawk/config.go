@@ -48,7 +48,7 @@ type Paths struct {
 // Config is the validated configuration.
 type Config struct {
 	TokenEndpoint    string
-	RootCAs          *x509.CertPool
+	CABundle         string // the mounted bundle's path, read afresh for every attempt
 	ExpectedAudience string
 	ExpectedSubject  string
 	Paths
@@ -84,11 +84,10 @@ func LoadConfig(getenv func(string) string) (Config, logline.ConfigItem, bool) {
 	}
 	c.TokenEndpoint = ep
 
-	pool, ok := loadBundle(getenv(EnvCABundle))
-	if !ok {
+	c.CABundle = getenv(EnvCABundle)
+	if _, ok := loadBundle(c.CABundle); !ok {
 		return Config{}, logline.ConfigCABundle, false
 	}
-	c.RootCAs = pool
 
 	c.ExpectedAudience = getenv(EnvExpectedAudience)
 	if !validValue(c.ExpectedAudience) {
