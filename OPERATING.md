@@ -57,8 +57,8 @@ once to remove a token file whose expiry its own volume does not record.
   workload's secrets, its sentinel file last; its own log shows each render. A healthy pod shows
   squawk's successes and the agent's renders both continuing.
 - **Probes.** squawk's startup, readiness and liveness probes pass. Liveness reads only squawk's own
-  loop (it ticked within 60 s, counted by the time since the machine started), never the endpoint or
-  the machine's clock, so a failing liveness probe means squawk's loop itself is stuck.
+  loop (it ticked within 60 s, counted by the kernel's monotonic clock), never the endpoint, the
+  machine's time or its sleep, so a failing liveness probe means squawk's loop itself is stuck.
 
 ## Failure classes
 
@@ -124,10 +124,12 @@ To find the cause of a crash, reproduce it outside the pod, against a test endpo
   volume in any container but squawk's and the agent's.
 - **Never skip TLS verification**, and never replace `SQUAWK_CA_BUNDLE` with a system-wide bundle.
   squawk has no option to skip it; do not put a proxy in front that does.
-- **Never count on the bundle alone to end trust in an authority that may have been abused.** A changed
-  bundle counts from the next attempt, at most 5 minutes later, but a mount that hangs keeps squawk on
-  the authorities it read last, and no line says so. Make the pods again, and trust is what the new
-  bundle holds.
+- **Never count on the bundle alone to end trust in an authority that may have been abused.** The next
+  attempt, at most 5 minutes after the change, goes by the new bundle if it can read it. If the mount
+  hangs, squawk goes on with the bundle it read last, and no line says so: the old trust lasts until a
+  read begun after the change has ended, and ends with the attempt after that. Make the pods again. A new
+  pod never has the old trust, but it must itself be able to read the bundle: where the mount hangs or
+  the file is malformed, it does not start.
 - **Never copy a token out of the pod**, for debugging or otherwise: not with `exec`, not by a copy,
   not into a ticket. The log line was made so that diagnosis needs none of it.
 - **Never edit squawk's own volume** (`state.json`) or delete its files to clear an alert: it holds

@@ -28,7 +28,7 @@ the item, never its value, and exit status 2).
 | Variable | Contract item | Form |
 |---|---|---|
 | `SQUAWK_TOKEN_ENDPOINT` | `token_endpoint` | an absolute `https://` URL with a host, no user information, no fragment; plain `http` is refused |
-| `SQUAWK_CA_BUNDLE` | `ca_bundle` | path to a PEM file of `CERTIFICATE` blocks only (at least one): the issuing chain of the endpoint's certificate. It is the only trust squawk uses; the system's store is never read. The file is read afresh for every attempt, so a change of authority needs no restart (mount the volume whole, never by sub-path); a file that cannot be used then is a failed attempt, `tls`, with nothing sent. The file counts only whole: no other text between or around the certificates. A read that has not ended after 5 s does not hold the attempt up: it goes on with the authorities last read whole |
+| `SQUAWK_CA_BUNDLE` | `ca_bundle` | path to a PEM file of `CERTIFICATE` blocks only (at least one): the issuing chain of the endpoint's certificate. It is the only trust squawk uses; the system's store is never read. The file is read afresh for every attempt, so a change of authority needs no restart (mount the volume whole, never by sub-path); a file that cannot be used then is a failed attempt, `tls`, with nothing sent. The file counts only whole: no other text between or around the certificates. An attempt waits up to 5 s for its read and goes by the newest read that has ended by then, so one that hangs does not hold it up |
 | `SQUAWK_EXPECTED_AUDIENCE` | `expected_audience` | the projected token's `aud`, exactly (printable ASCII, no spaces) |
 | `SQUAWK_EXPECTED_SUBJECT` | `expected_subject` | the projected token's `sub`, exactly (printable ASCII, no spaces) |
 
@@ -59,7 +59,7 @@ of 30 s and `E`/5 (contract H6). A trade's time is the start of its attempt.
 | One attempt's reads (the projected token, the bundle) and request, connect to last byte | 30 s together, counted from the attempt's start (the request gets what the reads left; reads that used it all send no request, and the attempt fails `timeout`); redirects are not followed; no proxy is used, whatever the environment says |
 | The loop's tick (expiry check, evidence of life) | at least every 5 s |
 | Startup margin | `M` of the token's life left, counted from its trade |
-| Liveness bound | the loop ticked within the last 60 s, counted by the time since the machine started: setting the machine's clock changes nothing |
+| Liveness bound | the loop ticked within the last 60 s, counted by the kernel's monotonic clock: neither setting the machine's time nor its sleep changes anything |
 
 During an outage the last access token stays until its expiry (`E` counted from the attempt's
 start, before the request was sent, so never later than the endpoint counts it), then squawk removes

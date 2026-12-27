@@ -52,7 +52,7 @@ type Paths struct {
 type Config struct {
 	TokenEndpoint    string
 	CABundle         string         // the mounted bundle's path, read afresh for every attempt
-	RootCAs          *x509.CertPool // the bundle as last read whole, at start at first
+	RootCAs          *x509.CertPool // what the bundle held at start
 	ExpectedAudience string
 	ExpectedSubject  string
 	Paths

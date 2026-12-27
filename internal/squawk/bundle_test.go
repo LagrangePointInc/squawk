@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"squawk/internal/logline"
 	"squawk/internal/testauth"
 )
 
@@ -184,10 +185,10 @@ func TestBundleReadThatEndsLate(t *testing.T) {
 		}
 		pool[i], _ = loadBundle(path)
 	}
-	r := &Runner{Cfg: h.cfg}
+	r := &Runner{Cfg: h.cfg, bundle: bundleRead{h.cfg.RootCAs, true}}
 	read := func(what string, d time.Duration, want *x509.CertPool) {
 		t.Helper()
-		if got, ok := r.readBundle(t.Context(), d); !ok || !got.Equal(want) {
+		if got, ok := r.readBundle(t.Context(), time.After(d)); !ok || !got.Equal(want) {
 			t.Errorf("%s: not the authorities wanted (ok %v)", what, ok)
 		}
 	}
@@ -195,15 +196,15 @@ func TestBundleReadThatEndsLate(t *testing.T) {
 	read("a whole file", long, pool[2])
 	endFirst := hang(t, path)
 	read("the read hangs: the last one read whole", short, pool[2])
-	under := r.reading
+	under := r.bundles.under
 	read("it still hangs", short, pool[2])
-	if r.reading != under {
+	if r.bundles.under != under {
 		t.Error("a second read was begun beside the one under way")
 	}
 	endSecond := hang(t, path)
 	endFirst(pem[0])
 	read("the first read ended late, the next hangs: what the first brought", time.Second, pool[0])
-	if r.reading == nil {
+	if r.bundles.under == nil {
 		t.Error("the file was not read again after the late read")
 	}
 	if err := os.WriteFile(path+".new", pem[1], 0o600); err != nil {
@@ -218,7 +219,74 @@ func TestBundleReadThatEndsLate(t *testing.T) {
 	hang(t, path)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got, ok := r.readBundle(ctx, long); ok || got != nil {
-		t.Error("a read goes on after the loop's end")
+	began := time.Now()
+	if got, ok := r.readBundle(ctx, time.After(long)); !ok || !got.Equal(pool[1]) || time.Since(began) > long/2 {
+		t.Error("the wait did not end with the loop")
+	}
+}
+
+// H4: when a read of the bundle has ended by the time the wait does, it
+// counts, whichever of the two came first: the newer authorities are the ones
+// trusted, and a file found malformed fails the attempt. Both are ready
+// before each call; select then picks by chance, so each case is asked often
+// enough that an order that loses the read cannot go unseen.
+func TestBundleReadEndedWithTheWait(t *testing.T) {
+	h := newHarness(t)
+	h.setHandler(h.success(300))
+	path := h.env[EnvCABundle]
+	data := testauth.NewAuthority(t).PEM
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := loadBundle(path)
+	hang(t, path) // no read begun by a call ends
+	over := make(chan time.Time)
+	close(over)
+	for _, ended := range []bundleRead{{newer, true}, {nil, false}} {
+		for range 200 {
+			r := &Runner{Cfg: h.cfg, bundle: bundleRead{h.cfg.RootCAs, true}}
+			r.bundles.under = make(chan bundleRead, 1)
+			r.bundles.under <- ended
+			if pool, ok := r.readBundle(t.Context(), over); ok != ended.ok || !pool.Equal(ended.pool) {
+				t.Fatalf("a read that had ended (sound: %v) lost to the wait's end", ended.ok)
+			}
+			if again, ok := r.readBundle(t.Context(), over); ok != ended.ok || !again.Equal(ended.pool) {
+				t.Fatalf("the next attempt does not go by the newest read (sound: %v)", ended.ok)
+			}
+			if r.bundles.under == nil {
+				t.Fatal("no read is under way")
+			}
+		}
+	}
+}
+
+// H1, H6: a read of the projected token that does not end is a timeout with
+// its line, and nothing is sent; the loop ticks, and trades again once the
+// file can be read.
+func TestTokenReadThatHangs(t *testing.T) {
+	h := newHarness(t)
+	p := testPolicy()
+	p.RequestTimeout = 300 * time.Millisecond
+	end := hang(t, h.cfg.Assertion)
+	if tok, fc := (&Runner{Cfg: h.cfg}).read(t.Context(), time.Now(), time.After(0)); tok != "" || fc != logline.ClassTimeout {
+		t.Errorf("a read that did not end gave class %q", fc.Code())
+	}
+	h.start(p)
+	for _, a := range h.waitAttempts(2)[:2] {
+		want(t, "failure_class while the read hangs", a["failure_class"], "timeout")
+	}
+	if n := len(h.requests()); n != 0 {
+		t.Errorf("%d requests sent with no token read", n)
+	}
+	if ok, _ := h.probe(ProbeLiveness); !ok {
+		t.Error("liveness fails while the read hangs")
+	}
+	tok := h.writeAssertion(h.goodClaims())
+	end([]byte("an older file"))
+	if !waitFor(10*time.Second, func() bool { return len(h.requests()) > 0 }) {
+		t.Fatal("no trade after the read ended")
+	}
+	if got := h.requests()[0].form.Get("client_assertion"); got != tok {
+		t.Error("what was sent is not what the file holds now")
 	}
 }

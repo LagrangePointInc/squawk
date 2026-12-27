@@ -25,8 +25,12 @@ type Runner struct {
 	st       state // what squawk knows: the token on disk's expiry is its own
 	vol      state // what squawk's own volume holds: the last state written, or read at start
 	failures int
-	reading  chan bundleRead                 // the read of the bundle under way, if any
-	saveFn   func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
+	// The reads of the two mounted files, and what the newest read of the
+	// bundle that has ended gave: at first, what it held at start.
+	tokens  reader[tokenRead]
+	bundles reader[bundleRead]
+	bundle  bundleRead
+	saveFn  func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
 	// The token write; defaults to writeFileAtomic (a seam for tests).
 	writeTokenFn func(path string, data []byte) error
 	// The projected token's read; defaults to readAssertion (a seam for tests).
@@ -41,12 +45,48 @@ func (r *Runner) writeToken(data []byte) error {
 	return writeFileAtomic(r.Cfg.Token, data)
 }
 
-// read reads the projected token and runs its local checks.
-func (r *Runner) read(now time.Time) (string, logline.FailureClass) {
-	if r.readFn != nil {
-		return r.readFn(&r.Cfg, now)
+// tokenRead is what one read of the projected token gave, and bundleRead what
+// one read of the mounted bundle did.
+type (
+	tokenRead struct {
+		token   string
+		failure logline.FailureClass
 	}
-	return readAssertion(&r.Cfg, now)
+	bundleRead struct {
+		pool *x509.CertPool
+		ok   bool
+	}
+)
+
+// read reads the projected token and runs its local checks. A read that has
+// not ended by timeout is a timeout.
+func (r *Runner) read(ctx context.Context, now time.Time, timeout <-chan time.Time) (string, logline.FailureClass) {
+	v, ended := r.tokens.newest(ctx, timeout, func() (v tokenRead) {
+		if r.readFn != nil {
+			v.token, v.failure = r.readFn(&r.Cfg, now)
+		} else {
+			v.token, v.failure = readAssertion(&r.Cfg, now)
+		}
+		return v
+	})
+	if !ended {
+		return "", logline.ClassTimeout
+	}
+	return v.token, v.failure
+}
+
+// readBundle returns the authorities this attempt trusts, those of the newest
+// read of the bundle that has ended by timeout. ok is false when that read
+// found the file missing or malformed.
+func (r *Runner) readBundle(ctx context.Context, timeout <-chan time.Time) (roots *x509.CertPool, ok bool) {
+	b, ended := r.bundles.newest(ctx, timeout, func() (b bundleRead) {
+		b.pool, b.ok = loadBundle(r.Cfg.CABundle)
+		return b
+	})
+	if ended {
+		r.bundle = b
+	}
+	return r.bundle.pool, r.bundle.ok
 }
 
 // save writes r.st to squawk's own volume.
@@ -111,6 +151,7 @@ func (r *Runner) rand() float64 {
 // does not write the start line (the caller does, before the configuration
 // is checked).
 func (r *Runner) Run(ctx context.Context) {
+	r.bundle = bundleRead{r.Cfg.RootCAs, r.Cfg.RootCAs != nil}
 	r.st, _ = loadState(r.Cfg.StateDir)
 	r.vol = r.st
 	removeStaleTemps(filepath.Dir(r.Cfg.Token))
@@ -122,7 +163,7 @@ func (r *Runner) Run(ctx context.Context) {
 
 	// The first tick is recorded before the first attempt, so liveness does
 	// not read a previous run's stale tick while that attempt is in flight.
-	r.st.LastTick = uptime()
+	r.st.LastTick = readClock()
 	_ = r.save()
 
 	next := r.now()
@@ -142,7 +183,7 @@ func (r *Runner) Run(ctx context.Context) {
 			}
 			next = n
 		}
-		r.st.LastTick = uptime()
+		r.st.LastTick = readClock()
 		_ = r.save()
 
 		wait := next.Sub(r.now())
@@ -178,7 +219,10 @@ func (r *Runner) removeToken() bool {
 func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, done bool) {
 	var res tradeResult
 	start := r.now()
-	assertion, fc := r.read(now)
+	assertion, fc := r.read(ctx, now, time.After(r.Policy.RequestTimeout))
+	if ctx.Err() != nil {
+		return time.Time{}, true
+	}
 	var roots *x509.CertPool
 	if fc == logline.NoFailure {
 		wait := min(r.Policy.BundleWait, r.Policy.RequestTimeout-r.now().Sub(start))
@@ -186,7 +230,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		// now is what this attempt trusts. One that cannot be used sends
 		// nothing (contract H4).
 		var ok bool
-		if roots, ok = r.readBundle(ctx, wait); !ok {
+		if roots, ok = r.readBundle(ctx, time.After(wait)); !ok {
 			fc = logline.ClassTLS
 		}
 		if ctx.Err() != nil {
@@ -212,7 +256,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 			fc = logline.ClassTimeout
 		}
 	}
-	end, tick := r.now(), uptime()
+	end, tick := r.now(), readClock()
 	var life time.Duration
 	if fc == logline.NoFailure {
 		// The token's life is counted from the attempt's start, before the
