@@ -2,10 +2,10 @@ package squawk
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io/fs"
 	"math/rand/v2"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -22,11 +22,15 @@ type Runner struct {
 	Rand   func() float64                       // uniform in [0, 1); defaults to math/rand/v2
 	After  func(time.Duration) <-chan time.Time // the loop's wait; defaults to a timer
 
-	client   *http.Client
 	st       state // what squawk knows: the token on disk's expiry is its own
 	vol      state // what squawk's own volume holds: the last state written, or read at start
 	failures int
-	saveFn   func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
+	// The reads of the two mounted files, and what the newest read of the
+	// bundle that has ended gave: at first, what it held at start.
+	tokens  reader[tokenRead]
+	bundles reader[bundleRead]
+	bundle  bundleRead
+	saveFn  func(dir string, s state) error // the state write; defaults to saveState (a seam for tests)
 	// The token write; defaults to writeFileAtomic (a seam for tests).
 	writeTokenFn func(path string, data []byte) error
 	// The projected token's read; defaults to readAssertion (a seam for tests).
@@ -41,12 +45,48 @@ func (r *Runner) writeToken(data []byte) error {
 	return writeFileAtomic(r.Cfg.Token, data)
 }
 
-// read reads the projected token and runs its local checks.
-func (r *Runner) read(now time.Time) (string, logline.FailureClass) {
-	if r.readFn != nil {
-		return r.readFn(&r.Cfg, now)
+// tokenRead is what one read of the projected token gave, and bundleRead what
+// one read of the mounted bundle did.
+type (
+	tokenRead struct {
+		token   string
+		failure logline.FailureClass
 	}
-	return readAssertion(&r.Cfg, now)
+	bundleRead struct {
+		pool *x509.CertPool
+		ok   bool
+	}
+)
+
+// read reads the projected token and runs its local checks. A read that has
+// not ended by timeout is a timeout.
+func (r *Runner) read(ctx context.Context, now time.Time, timeout <-chan time.Time) (string, logline.FailureClass) {
+	v, ended := r.tokens.newest(ctx, timeout, func() (v tokenRead) {
+		if r.readFn != nil {
+			v.token, v.failure = r.readFn(&r.Cfg, now)
+		} else {
+			v.token, v.failure = readAssertion(&r.Cfg, now)
+		}
+		return v
+	})
+	if !ended {
+		return "", logline.ClassTimeout
+	}
+	return v.token, v.failure
+}
+
+// readBundle returns the authorities this attempt trusts, those of the newest
+// read of the bundle that has ended by timeout. ok is false when that read
+// found the file missing or malformed.
+func (r *Runner) readBundle(ctx context.Context, timeout <-chan time.Time) (roots *x509.CertPool, ok bool) {
+	b, ended := r.bundles.newest(ctx, timeout, func() (b bundleRead) {
+		b.pool, b.ok = loadBundle(r.Cfg.CABundle)
+		return b
+	})
+	if ended {
+		r.bundle = b
+	}
+	return r.bundle.pool, r.bundle.ok
 }
 
 // save writes r.st to squawk's own volume.
@@ -111,7 +151,7 @@ func (r *Runner) rand() float64 {
 // does not write the start line (the caller does, before the configuration
 // is checked).
 func (r *Runner) Run(ctx context.Context) {
-	r.client = newHTTPClient(r.Cfg.RootCAs, r.Policy.RequestTimeout)
+	r.bundle = bundleRead{r.Cfg.RootCAs, r.Cfg.RootCAs != nil}
 	r.st, _ = loadState(r.Cfg.StateDir)
 	r.vol = r.st
 	removeStaleTemps(filepath.Dir(r.Cfg.Token))
@@ -123,7 +163,7 @@ func (r *Runner) Run(ctx context.Context) {
 
 	// The first tick is recorded before the first attempt, so liveness does
 	// not read a previous run's stale tick while that attempt is in flight.
-	r.st.LastTick = ms(r.now())
+	r.st.LastTick = readClock()
 	_ = r.save()
 
 	next := r.now()
@@ -143,7 +183,7 @@ func (r *Runner) Run(ctx context.Context) {
 			}
 			next = n
 		}
-		r.st.LastTick = ms(r.now())
+		r.st.LastTick = readClock()
 		_ = r.save()
 
 		wait := next.Sub(r.now())
@@ -179,17 +219,36 @@ func (r *Runner) removeToken() bool {
 func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, done bool) {
 	var res tradeResult
 	start := r.now()
-	assertion, fc := r.read(now)
+	assertion, fc := r.read(ctx, now, time.After(r.Policy.RequestTimeout))
+	if ctx.Err() != nil {
+		return time.Time{}, true
+	}
+	var roots *x509.CertPool
 	if fc == logline.NoFailure {
-		// The read and the request share one bound from the attempt's
-		// start: the request is given only what the read has left of it,
-		// and a read that used it all sends no request (a timeout). The
+		wait := min(r.Policy.BundleWait, r.Policy.RequestTimeout-r.now().Sub(start))
+		// The bundle is read for every attempt, as the token is: what it holds
+		// now is what this attempt trusts. One that cannot be used sends
+		// nothing (contract H4).
+		var ok bool
+		if roots, ok = r.readBundle(ctx, time.After(wait)); !ok {
+			fc = logline.ClassTLS
+		}
+		if ctx.Err() != nil {
+			return time.Time{}, true
+		}
+	}
+	if fc == logline.NoFailure {
+		// The reads and the request share one bound from the attempt's
+		// start: the request is given only what the reads have left of it,
+		// and reads that used it all send no request (a timeout). The
 		// attempt's deadline is a child of the loop's context: a request it
 		// cuts off is a timeout failure with its line, and only the loop's
 		// own end returns without one.
 		if left := r.Policy.RequestTimeout - r.now().Sub(start); left > 0 {
 			actx, cancel := context.WithTimeout(ctx, left)
-			res = trade(actx, r.client, r.Cfg.TokenEndpoint, assertion)
+			res = trade(actx, newHTTPClient(roots, r.Policy.RequestTimeout), r.Cfg.TokenEndpoint, assertion, func() logline.FailureClass {
+				return checkAssertion(&r.Cfg, assertion, r.now())
+			})
 			cancel()
 			if ctx.Err() != nil {
 				return time.Time{}, true
@@ -199,7 +258,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 			fc = logline.ClassTimeout
 		}
 	}
-	end := r.now()
+	end, tick := r.now(), readClock()
 	var life time.Duration
 	if fc == logline.NoFailure {
 		// The token's life is counted from the attempt's start, before the
@@ -253,7 +312,7 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		prev := r.st
 		r.st.LastSuccess, r.st.TokenExpiry, r.st.FreshUntil = ms(start), expiry, fresh
 		r.st.LastFailure = ""
-		r.st.LastTick = ms(end)
+		r.st.LastTick = tick
 		if r.save() != nil {
 			r.st = prev
 			r.st.TokenExpiry, r.st.FreshUntil = expiry, lower(prev.FreshUntil, fresh)
@@ -274,10 +333,10 @@ func (r *Runner) attempt(ctx context.Context, now time.Time) (next time.Time, do
 		r.failures++
 	}
 	r.st.LastFailure = fc.Code()
-	r.st.LastTick = ms(end)
-	if r.st != r.vol {
-		// After a success whose state write succeeded, the volume already
-		// holds this: no second write before the line.
+	r.st.LastTick = tick
+	if fc != logline.NoFailure {
+		// After a success the volume already holds this: no second write
+		// before the line.
 		_ = r.save()
 	}
 	a.NextAttempt = next

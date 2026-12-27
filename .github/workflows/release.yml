@@ -467,6 +467,6 @@ jobs:
             echo "| Commit | \`$SHA\` |"
             echo "| Tag | \`$TAG\` |"
             echo
-            echo "Verify: \`gh attestation verify oci://$IMAGE@$INDEX --repo $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-digest $SHA\`, and again with \`--predicate-type https://spdx.dev/Document/v2.3\` for the SBOM."
+            echo "Verify: \`gh attestation verify oci://$IMAGE@$INDEX --repo $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-digest $SHA --deny-self-hosted-runners\`, and again with \`--predicate-type https://spdx.dev/Document/v2.3\` for the SBOM."
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"

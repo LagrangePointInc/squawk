@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -690,8 +689,7 @@ func TestProcessProbes(t *testing.T) {
 	p.recs.expect(testauth.Exactly("start", 2), testauth.Exactly("stop", 2),
 		testauth.AtLeast("attempt/success", 1), testauth.AtLeast("attempt/failure", 1))
 	state := filepath.Join(p.env["SQUAWK_STATE_DIR"], "state.json")
-	now := time.Now().UnixMilli()
-	planted := fmt.Sprintf(`{"last_success_ms":0,"token_expiry_ms":0,"fresh_until_ms":0,"last_tick_ms":%d,"last_failure":"audience_mismatch"}`, now)
+	planted := `{"last_success_ms":0,"token_expiry_ms":0,"fresh_until_ms":0,"last_failure":"audience_mismatch"}`
 	if err := os.WriteFile(state, []byte(planted), 0o600); err != nil {
 		t.Fatal(err)
 	}

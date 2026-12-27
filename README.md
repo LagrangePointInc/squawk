@@ -16,7 +16,8 @@ release on the repository's Releases page. See [Releases](#releases) for how one
 to verify it. How to run it in production, what
 its failures mean and what never to do: [OPERATING.md](OPERATING.md).
 
-Changes come by pull request; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Changes come by pull request; see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security fault in
+private, see [SECURITY.md](SECURITY.md).
 
 ## Configuration
 
@@ -27,7 +28,7 @@ the item, never its value, and exit status 2).
 | Variable | Contract item | Form |
 |---|---|---|
 | `SQUAWK_TOKEN_ENDPOINT` | `token_endpoint` | an absolute `https://` URL with a host, no user information, no fragment; plain `http` is refused |
-| `SQUAWK_CA_BUNDLE` | `ca_bundle` | path to a PEM file of `CERTIFICATE` blocks only (at least one): the issuing chain of the endpoint's certificate. It is the only trust squawk uses; the system's store is never read |
+| `SQUAWK_CA_BUNDLE` | `ca_bundle` | path to a PEM file of `CERTIFICATE` blocks only (at least one): the issuing chain of the endpoint's certificate. It is the only trust squawk uses; the system's store is never read. The file is read afresh for every attempt, so a change of authority needs no restart (mount the volume whole, never by sub-path); a file that cannot be used then is a failed attempt, `tls`, with nothing sent. The file counts only whole: no other text between or around the certificates. An attempt waits up to 5 s for its read and goes by the newest read that has ended by then, so one that hangs does not hold it up |
 | `SQUAWK_EXPECTED_AUDIENCE` | `expected_audience` | the projected token's `aud`, exactly (printable ASCII, no spaces) |
 | `SQUAWK_EXPECTED_SUBJECT` | `expected_subject` | the projected token's `sub`, exactly (printable ASCII, no spaces) |
 
@@ -55,10 +56,10 @@ of 30 s and `E`/5 (contract H6). A trade's time is the start of its attempt.
 | Next trade after a success | a fraction of `E` drawn between 0.5 and 0.7 (0.6 plus or minus 0.1), but no later than `E` − `M` and no later than 5 minutes less the request bound and 10 s of reserved room after the trade (260 s), and no sooner than 10 s, the floor prevailing (`E` 30 s: 10 s; `E` 300 s: 150 s to 210 s; `E` 600 s: 260 s) |
 | Back-off after the n-th consecutive failure | 1 s doubled n times, at most 240 s, then plus or minus 25 % |
 | Longest interval between attempts | 5 minutes, jitter included, between attempt starts and between attempt lines, whatever each request takes, while squawk's own disk writes, its line and its wake-ups between two lines finish within 10 s of reserved room. After a success or a failure the next attempt starts at most 5 minutes less the request bound and the 10 s of room after the previous one started (after a failure a longer wait is drawn from the last tenth below that), so attempt lines are also at most 5 minutes apart |
-| One attempt's token read and request, connect to last byte | 30 s together, counted from the attempt's start (the request gets what the read left; a read that used it all sends no request and fails `timeout`); redirects are not followed; no proxy is used, whatever the environment says |
+| One attempt's reads (the projected token, the bundle) and request, connect to last byte | 30 s together, counted from the attempt's start (the request gets what the reads left; reads that used it all send no request, and the attempt fails `timeout`); redirects are not followed; no proxy is used, whatever the environment says |
 | The loop's tick (expiry check, evidence of life) | at least every 5 s |
 | Startup margin | `M` of the token's life left, counted from its trade |
-| Liveness bound | the loop ticked within the last 60 s |
+| Liveness bound | the loop ticked within the last 60 s, counted by the kernel's monotonic clock: neither setting the machine's time nor its sleep changes anything |
 
 During an outage the last access token stays until its expiry (`E` counted from the attempt's
 start, before the request was sent, so never later than the endpoint counts it), then squawk removes
@@ -123,8 +124,9 @@ container.
 | `internal/squawk` | configuration, local checks, the trade, the atomic write, the loop, the probes, and the fake-endpoint suite |
 | `internal/testauth` | test-only helpers: a throwaway authority, test assertions, canaries and the output checks |
 | `Dockerfile` | `FROM scratch`, the binary, user `65532:65532` (the platform's securityContext sets the real UID shared with the secrets agent) |
-| `.github/workflows` | `ci.yml`, the tests and the image built and run on every change; `release.yml`, the release |
+| `.github/workflows` | `ci.yml`, the tests and the image built and run on every change; `release.yml`, the release; `scan.yml`, the weekly scan for published faults in Go |
 | `OPERATING.md` | for operators: failure classes, what to check first, what never to do |
+| `SECURITY.md` | how to report a fault in private |
 
 ## Build and test
 
@@ -172,18 +174,20 @@ by digest and verify it as below; a version tag alone is not proof of what was r
 ### Verifying a release
 
 Pull and pin the image by digest, never by tag. With the GitHub CLI, check the signed build record
-and then the SBOM's, each against the repository, the release workflow's path and the release's
-commit, all three (a check that reads only the repository is not enough):
+and then the SBOM's, each against the repository, the release workflow's path, the release's
+commit and a build machine of GitHub's own, all four (a check that reads only the repository is not
+enough):
 
 ```
 IMAGE=ghcr.io/lagrangepointinc/squawk@sha256:<the release's digest>
 COMMIT=<the release's commit>
 gh attestation verify "oci://$IMAGE" --repo LagrangePointInc/squawk \
   --signer-workflow LagrangePointInc/squawk/.github/workflows/release.yml \
-  --source-digest "$COMMIT"
+  --source-digest "$COMMIT" --deny-self-hosted-runners
 gh attestation verify "oci://$IMAGE" --repo LagrangePointInc/squawk \
   --signer-workflow LagrangePointInc/squawk/.github/workflows/release.yml \
-  --source-digest "$COMMIT" --predicate-type https://spdx.dev/Document/v2.3
+  --source-digest "$COMMIT" --deny-self-hosted-runners \
+  --predicate-type https://spdx.dev/Document/v2.3
 ```
 
 Add `--source-ref refs/tags/vX.Y.Z` to check the tag as well, and `--bundle-from-oci` to read the

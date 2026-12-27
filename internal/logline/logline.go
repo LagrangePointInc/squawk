@@ -17,7 +17,7 @@ import (
 
 // Versions reported in every line and by the version command.
 const (
-	SquawkVersion   = "0.2.0"
+	SquawkVersion   = "0.2.1"
 	ContractVersion = "1.1"
 )
 

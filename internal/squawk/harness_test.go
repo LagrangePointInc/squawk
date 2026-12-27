@@ -251,6 +251,7 @@ func testPolicy() Policy {
 		Fraction: 0.6, Jitter: 0.1, Floor: 10 * time.Second,
 		BackoffBase: 20 * time.Millisecond, BackoffCap: 80 * time.Millisecond, BackoffJitter: 0.25,
 		Tick: 10 * time.Millisecond, LiveBound: 2 * time.Second,
+		BundleWait:     500 * time.Millisecond,
 		RequestTimeout: 1 * time.Second,
 	}
 }
