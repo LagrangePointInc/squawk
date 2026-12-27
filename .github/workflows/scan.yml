@@ -28,10 +28,6 @@ jobs:
         with:
           fetch-depth: 0 # the releases' tags
           persist-credentials: false
-      - name: govulncheck, an exact version, checked against Go's checksum database
-        run: |
-          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: The newest release and main, each with its own toolchain
         run: |
           released="$(git tag --list 'v*' --sort=-v:refname | sed -n 1p)"
@@ -42,8 +38,15 @@ jobs:
             cd "$RUNNER_TEMP/tree-$ref"
             GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)"
             export GOTOOLCHAIN
+            path="$PATH"
+            PATH="$(go env GOROOT)/bin:$PATH"
             echo "== $ref, $(go version)"
-            govulncheck ./... || failed=1
+            # An exact version, checked against Go's checksum database, and built
+            # with this tree's toolchain, which also stands first in the path: it
+            # cannot read a Go newer than the one it was built with or finds there.
+            GOBIN="$RUNNER_TEMP/bin-$ref" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+            "$RUNNER_TEMP/bin-$ref/govulncheck" ./... || failed=1
+            PATH="$path"
             cd "$GITHUB_WORKSPACE"
           done
           exit "$failed"
