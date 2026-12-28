@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // Item 1: the request is exactly the documented one.

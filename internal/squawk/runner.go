@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 )
 
 // Runner is the refresh loop.

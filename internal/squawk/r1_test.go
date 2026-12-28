@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // runOnClock runs the loop on clock with the binary's own policy and a fixed

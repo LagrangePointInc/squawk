@@ -206,7 +206,7 @@ jobs:
           test -n "$want"
           case "$(go version)" in "go version $want "*) ;; *) echo "not $want"; exit 1 ;; esac
       - name: Standard library only
-        run: test "$(go list -m all)" = "squawk"
+        run: test "$(go list -m all)" = "github.com/LagrangePointInc/squawk"
       - name: Vet
         run: go vet ./...
       - name: Test

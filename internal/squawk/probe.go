@@ -4,7 +4,7 @@ import (
 	"os"
 	"time"
 
-	"squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 )
 
 // Probe names one of the three exec probes.

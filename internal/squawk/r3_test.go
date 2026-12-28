@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // reservedRoom is the room the contract reserves for squawk's own disk

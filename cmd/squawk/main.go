@@ -11,8 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	"squawk/internal/logline"
-	"squawk/internal/squawk"
+	"github.com/LagrangePointInc/squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/squawk"
 )
 
 // Exit codes, beside logline.ExitNoOutput. A crash exits with Go's status, 2

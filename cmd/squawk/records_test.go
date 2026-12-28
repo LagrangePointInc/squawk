@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // The process harness's schema check cannot pass vacuously: with one run's

@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // The process's whole output is squawk's own closed line on standard output,
@@ -284,10 +284,13 @@ func TestSelfTestsWriteKnownNamesOnly(t *testing.T) {
 	}
 }
 
+// module is squawk's own name in a stack.
+const module = "github.com/LagrangePointInc/squawk"
+
 var (
 	stackHead  = regexp.MustCompile(`^(goroutine 1 \[running(, locked to thread)?\]|runtime stack):$`)
-	stackFrame = regexp.MustCompile(`^((?:[a-z0-9_.-]+/)*[a-z0-9_]+)\.[A-Za-z0-9_.()*]+\([0-9a-fx?, {}.]*\)$`)
-	stackPlace = regexp.MustCompile(`^\t([a-z0-9_./-]+)/[a-z0-9_]+\.(?:go|s):[0-9]+ \+0x[0-9a-f]+(?: fp=0x[0-9a-f]+ sp=0x[0-9a-f]+ pc=0x[0-9a-f]+)?$`)
+	stackFrame = regexp.MustCompile(`^((?:[A-Za-z0-9_.-]+/)*[a-z0-9_]+)\.[A-Za-z0-9_.()*]+\([0-9a-fx?, {}.]*\)$`)
+	stackPlace = regexp.MustCompile(`^\t([A-Za-z0-9_./-]+)/[a-z0-9_]+\.(?:go|s):[0-9]+ \+0x[0-9a-f]+(?: fp=0x[0-9a-f]+ sp=0x[0-9a-f]+ pc=0x[0-9a-f]+)?$`)
 )
 
 // checkRefusal returns what is wrong with what Go wrote when it refused a
@@ -311,7 +314,7 @@ func checkRefusal(out, says string, packages map[string]bool) string {
 		if frame == nil || place == nil {
 			return "a line is not of a stack's form"
 		}
-		if frame[1] == "main" || strings.HasPrefix(frame[1], "squawk/") {
+		if frame[1] == "main" || strings.HasPrefix(frame[1], module+"/") {
 			return "a frame is squawk's"
 		}
 		if !packages[frame[1]] || place[1] != frame[1] {
@@ -466,7 +469,7 @@ func TestRefusedSettingStopsGoItself(t *testing.T) {
 		{says + "\n", false},
 		{head, false},
 		{head + inGo + begun, false},
-		{head + "squawk/internal/logline.TakeOutput()\n\tsquawk/internal/logline/output.go:27 +0x1\n", false},
+		{head + module + "/internal/logline.TakeOutput()\n\t" + module + "/internal/logline/output.go:27 +0x1\n", false},
 		{head + inGo + "secret\n", false},
 		{head + "secret.init()\n\tsecret/policy.go:22 +0x296\n", false},
 		{head + "crypto/tls.init(secret)\n\tcrypto/tls/policy.go:22 +0x296\n", false},

@@ -1,4 +1,4 @@
-module squawk
+module github.com/LagrangePointInc/squawk
 
 go 1.26
 

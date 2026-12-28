@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	"squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 )
 
 // Environment variables. The first four are the platform-set values; the

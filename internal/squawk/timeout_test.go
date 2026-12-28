@@ -2,9 +2,9 @@ package squawk
 
 import (
 	"context"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 	"io"
 	"net/http"
-	"squawk/internal/logline"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +37,13 @@ func TestAnswerCutOffByTheBound(t *testing.T) {
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}
+	cutReason := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(400)
+		_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
 	for _, tc := range []struct {
 		name    string
 		handler http.HandlerFunc
@@ -49,6 +56,7 @@ func TestAnswerCutOffByTheBound(t *testing.T) {
 		{"control: the endpoint cuts its own body", cut, "bad_response", float64(200), nil},
 		{"an error answer, headers only", hold(503, ""), "http_error", float64(503), "other"},
 		{"an error answer and a whole reason, held open", hold(400, `{"error":"invalid_client"}`), "http_error", float64(400), "other"},
+		{"an error answer and a whole reason, which the endpoint cuts", cutReason, "http_error", float64(400), "other"},
 		{"an error answer and part of its reason", hold(400, `{"error":"invalid_cl`), "http_error", float64(400), "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
