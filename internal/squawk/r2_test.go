@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // R2 fixes, a failed state write and a restart (H8, H9, 3.6; 5.1 tests 9

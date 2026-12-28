@@ -121,7 +121,8 @@ container.
 |---|---|
 | `cmd/squawk` | the binary's entry point and the process-level tests |
 | `internal/logline` | the only writer of output, and what closes every other way out |
-| `internal/squawk` | configuration, local checks, the trade, the atomic write, the loop, the probes, and the fake-endpoint suite |
+| `internal/squawk` | configuration, local checks, the trade in the log's codes, the atomic write, the loop, the probes, and the fake-endpoint suite |
+| `trade` | the one request to the token endpoint, as a package another program can import; what Go's own libraries write is the importing program's to close |
 | `internal/testauth` | test-only helpers: a throwaway authority, test assertions, canaries and the output checks |
 | `Dockerfile` | `FROM scratch`, the binary, user `65532:65532` (the platform's securityContext sets the real UID shared with the secrets agent) |
 | `.github/workflows` | `ci.yml`, the tests and the image built and run on every change; `release.yml`, the release; `scan.yml`, the weekly scan for published faults in Go |

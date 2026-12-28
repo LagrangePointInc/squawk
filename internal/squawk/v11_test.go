@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 )
 
 // clockRun runs the loop on a fake clock with the binary's own policy and a

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 )
 
 const maxAssertionLen = 64 << 10

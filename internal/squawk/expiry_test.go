@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/logline"
+	"github.com/LagrangePointInc/squawk/internal/logline"
 )
 
 // H1: a projected token past its own expiry is not sent, however long after

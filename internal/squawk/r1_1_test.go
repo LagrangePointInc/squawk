@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"squawk/internal/testauth"
+	"github.com/LagrangePointInc/squawk/internal/testauth"
 )
 
 // step is one request in a scenario: how long it takes in the loop's time
