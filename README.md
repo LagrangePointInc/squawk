@@ -9,6 +9,10 @@ It holds no standing credential, never sees a secret value, opens no listening s
 logs only fixed fields. The requirements and the contract with the pod around it are in
 [CONTRACT.md](CONTRACT.md) (contract version 1.1).
 
+**The name** comes from aviation. When radar interrogates an aircraft, its transponder answers with
+a short code that says which aircraft it is, and that code is called its squawk. This program does
+the same for a workload: asked who it is, it answers with the workload's own identity.
+
 **Status: before 1.0.** Releases are published only by the release workflow, as one container
 image for linux/amd64 and linux/arm64 in the GitHub Container Registry as
 `ghcr.io/lagrangepointinc/squawk`, its digest in the release run's summary; the workflow makes no
